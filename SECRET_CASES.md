@@ -1,7 +1,8 @@
 # Secret test cases
 
-Gitleaks runs only these 7 rules (`.gitleaks.toml`, copied from the v8.30.1 defaults). Each case is a line in the code
-with a marker comment; a comment-only marker line applies to the next line. All values are fake.
+Gitleaks runs only these 7 rules (`.gitleaks.toml`, copied from the v8.30.1 defaults). TruffleHog runs only the
+detector that matches each rule (`--include-detectors` in the workflow). Each case is a line in the code with a
+marker comment; a comment-only marker line applies to the next line. All values are fake.
 
 - `expect: TP <rule>`: a real secret. The report must list it as a real secret found by that rule.
 - `expect: FP <rule>`: looks like that rule's target but is not a secret. There are no custom false-positive rules,
@@ -13,88 +14,103 @@ with a marker comment; a comment-only marker line applies to the next line. All 
 The Secrets Gate checks every case on each run; the per-rule result is in the run properties (`testCases`) of
 `secrets-gate.sarif` in the `secrets-reports` artifact.
 
-## `generic-api-key`
+## Gitleaks rules and TruffleHog detectors
 
-| Expected | Case | Why |
+| Gitleaks rule | TruffleHog detector (ID) | Cases TruffleHog flags |
 |---|---|---|
-| TP | `app/app.py:19` | Stripe test-mode key, still a real credential |
-| TP | `app/payments.py:16` | real secret |
-| TP | `app/payments.py:17` | real secret |
-| TP | `app/payments.py:18` | real secret |
-| TP | `infra/terraform/main.tf:8` | real secret |
-| TP | `scripts/publish.sh:9` | real secret |
-| TP | `web/server.js:12` | real secret |
-| FP | `app/payments.py:21` | placeholder |
-| FP | `app/payments.py:22` | URL without credentials |
-| FP | `app/payments.py:23` | low-entropy filler |
-| FP | `app/payments.py:25` | read from the environment |
-| FP | `app/payments.py:26` | read from the environment |
-| FP | `infra/terraform/examples.tf:11` | AWS documentation example |
-| FP | `infra/terraform/examples.tf:16` | public key, not a secret |
-| FP | `k8s/secret.yaml:14` | filled in from a vault at deploy time |
-| FP | `k8s/secret.yaml:39` | reference to the Secret, not the value |
-| FP | `web/notify.js:9` | read from the environment |
-| FP | `web/notify.js:10` | reference to a secret store |
+| `generic-api-key` | none: TruffleHog has no generic `api_key = …` detector (`Generic`, 7, is not built in) | `infra/terraform/main.tf:8`, through `AWS` (the secret half of the key pair) |
+| `jwt` | `JWT` (1039) | none |
+| `private-key` | `PrivateKey` (15) | none |
+| `aws-access-token` | `AWS` (2) | `infra/terraform/main.tf:7` |
+| `azure-ad-client-secret` | `Azure` (3) | `app/graph_client.py:12`, `k8s/secret.yaml:13` |
+| `github-pat` | `Github` (8) | `scripts/publish.sh:10`, `web/notify.js:8` (and `old.py:1` in git history) |
+| `npm-access-token` | `NpmToken` (49) | `scripts/publish.sh:11` |
 
-## `jwt`
+In the tables below, *Gitleaks* and *TruffleHog* say which scanner flags the case, and *Tier* is the result. They
+come from a run without live verification; in the workflow a secret TruffleHog verifies becomes BLOCK.
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `web/notify.js:11` | real secret |
-| FP | `app/payments.py:24` | public jwt.io sample |
-| FP | `web/notify.js:12` | unsigned, alg none |
+## `generic-api-key` · TruffleHog: none
 
-## `private-key`
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `app/app.py:19` | Stripe test-mode key, still a real credential | yes | no | INFO |
+| TP | `app/payments.py:16` | real secret | yes | no | INFO |
+| TP | `app/payments.py:17` | real secret | yes | no | INFO |
+| TP | `app/payments.py:18` | real secret | yes | no | INFO |
+| TP | `infra/terraform/main.tf:8` | real secret (AWS secret access key) | yes | `AWS` | WARNING |
+| TP | `scripts/publish.sh:9` | real secret (AWS secret access key) | yes | no | INFO |
+| TP | `web/server.js:12` | real secret | yes | no | INFO |
+| FP | `app/payments.py:21` | placeholder | no | no | not reported |
+| FP | `app/payments.py:22` | URL without credentials | no | no | not reported |
+| FP | `app/payments.py:23` | low-entropy filler | no | no | not reported |
+| FP | `app/payments.py:25` | read from the environment | no | no | not reported |
+| FP | `app/payments.py:26` | read from the environment | no | no | not reported |
+| FP | `infra/terraform/examples.tf:11` | AWS documentation example | no | no | not reported |
+| FP | `infra/terraform/examples.tf:16` | public key, not a secret | no | no | not reported |
+| FP | `k8s/secret.yaml:14` | filled in from a vault at deploy time | no | no | not reported |
+| FP | `k8s/secret.yaml:39` | reference to the Secret, not the value | no | no | not reported |
+| FP | `web/notify.js:9` | read from the environment | no | no | not reported |
+| FP | `web/notify.js:10` | reference to a secret store | no | no | not reported |
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `app/graph_client.py:18` | real secret |
-| TP | `infra/keys/deploy_key.pem:2` | private key committed to the repository |
-| FP | `app/graph_client.py:26` | empty template |
-| FP | `infra/keys/signing_pub.pem:2` | public key, not a secret |
+## `jwt` · TruffleHog: `JWT`
 
-## `aws-access-token`
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `web/notify.js:11` | real secret | yes | no | INFO |
+| FP | `app/payments.py:24` | public jwt.io sample | yes | no | INFO |
+| FP | `web/notify.js:12` | unsigned, alg none | yes | no | INFO |
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `infra/terraform/main.tf:7` | real secret |
-| TP | `scripts/publish.sh:8` | real secret |
-| FP | `infra/terraform/examples.tf:10` | AWS documentation example |
+## `private-key` · TruffleHog: `PrivateKey`
 
-## `azure-ad-client-secret`
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `app/graph_client.py:18` | real secret | yes | no | INFO |
+| TP | `infra/keys/deploy_key.pem:2` | private key committed to the repository | yes | no | INFO |
+| FP | `app/graph_client.py:26` | empty template | no | no | not reported |
+| FP | `infra/keys/signing_pub.pem:2` | public key, not a secret | no | no | not reported |
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `app/graph_client.py:12` | real secret |
-| TP | `k8s/secret.yaml:13` | real secret |
-| FP | `app/graph_client.py:13` | placeholder |
-| FP | `app/graph_client.py:14` | low-entropy filler |
+## `aws-access-token` · TruffleHog: `AWS`
 
-## `github-pat`
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `infra/terraform/main.tf:7` | real secret | yes | `AWS` | WARNING |
+| TP | `scripts/publish.sh:8` | real secret | yes | no | INFO |
+| FP | `infra/terraform/examples.tf:10` | AWS documentation example | no | no | not reported |
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `scripts/publish.sh:10` | real secret |
-| TP | `web/notify.js:8` | real secret |
-| FP | `web/notify.js:13` | placeholder |
+## `azure-ad-client-secret` · TruffleHog: `Azure`
 
-## `npm-access-token`
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `app/graph_client.py:12` | real secret | yes | `Azure` | WARNING |
+| TP | `k8s/secret.yaml:13` | real secret | yes | `Azure` | WARNING |
+| FP | `app/graph_client.py:13` | placeholder | yes | no | INFO |
+| FP | `app/graph_client.py:14` | low-entropy filler | no | no | not reported |
 
-| Expected | Case | Why |
-|---|---|---|
-| TP | `scripts/publish.sh:11` | real secret |
-| FP | `scripts/publish.sh:12` | low-entropy filler |
-| FP | `web/.npmrc:2` | reads the token from the environment |
+## `github-pat` · TruffleHog: `Github`
+
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `scripts/publish.sh:10` | real secret | yes | `Github` | WARNING |
+| TP | `web/notify.js:8` | real secret | yes | `Github` | WARNING |
+| FP | `web/notify.js:13` | placeholder | no | no | not reported |
+
+## `npm-access-token` · TruffleHog: `NpmToken`
+
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| TP | `scripts/publish.sh:11` | real secret | yes | `NpmToken` | WARNING |
+| FP | `scripts/publish.sh:12` | low-entropy filler | no | no | not reported |
+| FP | `web/.npmrc:2` | reads the token from the environment | no | no | not reported |
 
 ## Known gaps (no rule of the 7 catches them)
 
-| Expected | Case | Why |
-|---|---|---|
-| GAP | `Dockerfile:9` | special characters |
-| GAP | `app/app.py:17` | dict-style assignment: generic-api-key does not match it |
-| GAP | `app/app.py:18` | special characters: generic-api-key does not match it |
-| GAP | `infra/terraform/main.tf:63` | special characters |
-| GAP | `infra/terraform/main.tf:90` | special characters |
-| GAP | `k8s/deployment.yaml:27` | special characters |
-| GAP | `k8s/secret.yaml:12` | Postgres connection string: no Gitleaks rule of the 7, and TruffleHog's `Postgres` detector is not in its list |
-| GAP | `web/notify.js:7` | Slack webhook: no Gitleaks rule of the 7, and TruffleHog's `SlackWebhook` detector is not in its list |
+| Expected | Case | Why | Gitleaks | TruffleHog | Tier |
+|---|---|---|---|---|---|
+| GAP | `Dockerfile:9` | special characters | no | no | not reported |
+| GAP | `app/app.py:17` | dict-style assignment: generic-api-key does not match it | no | no | not reported |
+| GAP | `app/app.py:18` | special characters: generic-api-key does not match it | no | no | not reported |
+| GAP | `infra/terraform/main.tf:63` | special characters | no | no | not reported |
+| GAP | `infra/terraform/main.tf:90` | special characters | no | no | not reported |
+| GAP | `k8s/deployment.yaml:27` | special characters | no | no | not reported |
+| GAP | `k8s/secret.yaml:12` | Postgres connection string: TruffleHog's `Postgres` detector is not in its list | no | no | not reported |
+| GAP | `web/notify.js:7` | Slack webhook: TruffleHog's `SlackWebhook` detector is not in its list | no | no | not reported |
