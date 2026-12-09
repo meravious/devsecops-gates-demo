@@ -20,3 +20,10 @@ description = "Secret or token assigned to a string literal"
 regex = '''(?i)[a-z0-9_]*(?:secret|token)[a-z0-9_]*["']?\]?\s*[:=]\s*["']([^"'\s]{16,})["']'''
 secretGroup = 1
 keywords = ["secret", "token"]
+
+[[rules]]
+id = "connection-string-password"
+description = "Password inside a connection string (scheme://user:password@host)"
+regex = '''(?i)\b[a-z][a-z0-9+.-]{1,20}://[^:/\s"'@]+:([^@/\s"']{6,})@[^\s"']+'''
+secretGroup = 1
+keywords = ["://"]

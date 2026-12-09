@@ -13,9 +13,12 @@
 #   - setup-python pins the Python used by Semgrep and the license check.
 #   - TruffleHog gets a second, report-only pass without --only-verified, because the fake
 #     secrets in this repo can never verify.
-#   - The Secrets Gate adds a secret context report (.github/scripts/secret_context.py, rules in
-#     .gitleaks.toml and .github/secret-catalog.json): for each secret, where it is in the code, what
-#     uses it and who owns it, and who is affected if it is rotated. Fixed rules, no AI; report only.
+#   - TruffleHog and Gitleaks run as containers over the whole codebase (all history plus the current
+#     files) instead of the actions, which only scan the commits of the push or pull request.
+#   - The Secrets Gate adds a report (.github/scripts/secret_context.py, rules in .gitleaks.toml and
+#     .github/secret-catalog.json): the Gitleaks findings table with, per secret, a real / false-positive
+#     verdict, what uses it, who is affected if it is rotated, a section per team, and a check against
+#     the test cases marked "expect: TP|FP" in the code. Fixed rules, no AI; report only.
 # The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
 # as on the page, for readability.
 
@@ -40,18 +43,43 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: TruffleHog Secret Scan
-        uses: trufflesecurity/trufflehog@v3.97.9
-        with:
-          path: ./
-          extra_args: --only-verified
+      # Both secret scanners read the whole codebase: every commit of history plus the current files,
+      # not only the commits of the push or pull request that started the run.
+      - name: TruffleHog Secret Scan (verified only, full history)
+        run: |
+          set +e
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo:ro" \
+            trufflesecurity/trufflehog:3.97.9 git file:///repo --only-verified --fail --no-update --json \
+            > "$RUNNER_TEMP/trufflehog-verified.json" 2> "$RUNNER_TEMP/trufflehog-verified.log"
+          rc=$?
+          set -e
+          if grep -q '"level":"error"' "$RUNNER_TEMP/trufflehog-verified.log"; then
+            echo "TruffleHog could not scan the repository: failing closed"; exit 1
+          fi
+          COUNT=$(grep -c '"DetectorName"' "$RUNNER_TEMP/trufflehog-verified.json" || true)
+          rm -f "$RUNNER_TEMP/trufflehog-verified.json"
+          echo "TruffleHog verified secrets in full history: ${COUNT:-0}"
+          [ "$rc" -eq 0 ] || { echo "Secrets gate failed: TruffleHog found verified secrets"; exit 1; }
 
-      - name: Gitleaks Scan
+      - name: Gitleaks Scan (full history and current files)
         if: ${{ !cancelled() }}
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: false
+        run: |
+          gl() {
+            docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -v "$RUNNER_TEMP:/out" \
+              zricethezav/gitleaks:v8.30.1 detect --source /repo --config /repo/.gitleaks.toml \
+              --no-banner --log-level warn --exit-code 0 "$@"
+          }
+          gl --report-format json --report-path /out/gitleaks-history.json
+          gl --no-git --report-format json --report-path /out/gitleaks-tree.json
+          gl --redact --report-format sarif --report-path /out/results.sarif
+          cp "$RUNNER_TEMP/results.sarif" results.sarif
+          HISTORY=$(jq length "$RUNNER_TEMP/gitleaks-history.json")
+          TREE=$(jq length "$RUNNER_TEMP/gitleaks-tree.json")
+          echo "Gitleaks: $HISTORY findings in $(git rev-list --count HEAD) commits of history, $TREE in the current files"
+          if [ "$HISTORY" -gt 0 ] || [ "$TREE" -gt 0 ]; then
+            echo "Secrets gate failed: Gitleaks found leaks (details in the Secrets Gate report on the Summary page)"
+            exit 1
+          fi
 
       - name: TruffleHog report, all results (report only, never fails)
         if: ${{ !cancelled() }}
@@ -67,22 +95,11 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Secret context report (report only): where each secret is, what uses it, who is affected by
-      # rotating it. Fixed rules, no AI. The unredacted Gitleaks reports stay in RUNNER_TEMP, are never
-      # uploaded and are deleted at the end of the job.
-      - name: Gitleaks scans for the context report (unredacted, not uploaded)
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: |
-          for mode in tree history; do
-            extra=""; [ "$mode" = tree ] && extra="--no-git"
-            docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -v "$RUNNER_TEMP:/out" \
-              zricethezav/gitleaks:v8.30.1 detect $extra --source /repo --config /repo/.gitleaks.toml \
-              --no-banner --log-level warn --report-format json \
-              --report-path "/out/gitleaks-$mode.json" --exit-code 0
-          done
-
-      - name: Secret context report (report only)
+      # Secrets Gate report (report only): the Gitleaks findings table plus, for each secret, a
+      # real / false-positive verdict, what uses it, who is affected by rotating it, a section per team
+      # and a check against the test-case markers. Fixed rules, no AI. The unredacted Gitleaks reports
+      # stay in RUNNER_TEMP, are never uploaded and are deleted at the end of the job.
+      - name: Secrets Gate report (report only)
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
@@ -91,12 +108,13 @@ jobs:
             --gitleaks-history "$RUNNER_TEMP/gitleaks-history.json" \
             --trufflehog trufflehog-all.json \
             --catalog .github/secret-catalog.json \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ref "$GITHUB_REF_NAME" \
             --md secret-context.md --json secret-context.json
           cat secret-context.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Delete unredacted Gitleaks reports
         if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP/gitleaks-tree.json" "$RUNNER_TEMP/gitleaks-history.json"
+        run: rm -f "$RUNNER_TEMP"/gitleaks-*.json "$RUNNER_TEMP"/trufflehog-verified.*
 
       - name: Upload secrets reports
         if: ${{ !cancelled() }}

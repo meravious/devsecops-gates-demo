@@ -14,9 +14,9 @@ from flask import Flask, redirect, render_template_string, request, send_file
 app = Flask(__name__)
 
 # Hard-coded secrets (fake values): Gitleaks, TruffleHog (unverified), Semgrep p/secrets
-app.config["SECRET_KEY"] = "f3Kq9Lm2Zx7TvB4nR1sW6yHc8PdJ0eUa"
-DB_PASSWORD = "Pr0d-Db-P@ssw0rd-2026!"
-STRIPE_API_KEY = "sk_test_51Hx9QzKq3LmTvB4nR1sW6yHc8PdJ0eUaZx7Tf3Kq9Lm2"
+app.config["SECRET_KEY"] = "f3Kq9Lm2Zx7TvB4nR1sW6yHc8PdJ0eUa"  # expect: TP
+DB_PASSWORD = "Pr0d-Db-P@ssw0rd-2026!"  # expect: TP
+STRIPE_API_KEY = "sk_test_51Hx9QzKq3LmTvB4nR1sW6yHc8PdJ0eUaZx7Tf3Kq9Lm2"  # expect: TP (test-mode key, still a real credential)
 
 
 def get_db():
