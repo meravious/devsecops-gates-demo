@@ -5,8 +5,9 @@ Every finding gets one row (secret, rule ID, location, commit, author, date, use
   BLOCK    TruffleHog live-verified the secret (with or without Gitleaks): the gate fails
   WARNING  Gitleaks and TruffleHog both found it, TruffleHog could not verify it
   INFO     only one scanner found it (Gitleaks alone, or TruffleHog alone without verification)
-Values that match a catalog false_positive_rule are reported as suppressed, not tiered.
-Fixed rules only (no AI); the only network calls are TruffleHog's own verification, in the workflow.
+Whether a finding is real is left to the scanners (Gitleaks allowlists, stopwords and entropy limits; TruffleHog
+verification): there are no custom false-positive rules. Fixed rules only (no AI); the only network calls are
+TruffleHog's own verification, in the workflow.
 
 Also, per finding: where the secret sits in the product and what uses it (parsers for Python, JS, Terraform,
 Kubernetes, Dockerfile), its type (catalog secret_types), and a check of the result against the test-case
@@ -24,12 +25,10 @@ import argparse
 import ast
 import hashlib
 import json
-import math
 import os
 import re
 import subprocess
 import sys
-from collections import Counter
 
 EMAIL_RE = re.compile(r"<?[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>?")
 PATH_PREFIXES = ("/repo/", "/src/", "/pwd/", "./")
@@ -44,9 +43,8 @@ TIER_TEXT = {
     "BLOCK": "live-verified by TruffleHog",
     "WARNING": "found by Gitleaks and TruffleHog, not verified",
     "INFO": "found by one scanner only, not verified",
-    "FALSE_POSITIVE": "false positive",
 }
-SARIF_LEVEL = {"BLOCK": "error", "WARNING": "warning", "INFO": "note", "FALSE_POSITIVE": "note"}
+SARIF_LEVEL = {"BLOCK": "error", "WARNING": "warning", "INFO": "note"}
 IDENT_BEFORE_URL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"']?[A-Za-z][A-Za-z0-9+.-]*://[^\"'\s]*$")
 MARKER_RE = re.compile(r"(?:#|//)\s*expect:\s*(TP|FP|GAP)\b(?:[ \t]+([a-z][a-z0-9-]*[a-z0-9]))?")
 # Settings a framework reads by itself, so no line of the app's own code references them.
@@ -70,13 +68,6 @@ def rel(path):
 
 def short_id(value):
     return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()[:12]
-
-
-def entropy(value):
-    if not value:
-        return 0.0
-    counts = Counter(value)
-    return -sum(c / len(value) * math.log2(c / len(value)) for c in counts.values())
 
 
 def cell(text):
@@ -334,20 +325,7 @@ def classify_use(path, text, ctx):
     return "referenced"
 
 
-# ---------------------------------------------------------------- verdicts and types
-
-def false_positive(catalog, group):
-    for rule in catalog.get("false_positive_rules", []):
-        only = set(rule.get("only_rules", []))
-        if only and not (only & group["rules"]):
-            continue
-        value = group["_value"]
-        if rule.get("value_regex") and re.search(rule["value_regex"], value):
-            return rule
-        if "max_entropy" in rule and entropy(value) < rule["max_entropy"]:
-            return rule
-    return None
-
+# ---------------------------------------------------------------- types
 
 def match_type(catalog, group):
     for t in catalog.get("secret_types", []):
@@ -460,14 +438,12 @@ def analyse(args):
             g["locations"].append(d)
             if d["name"]:
                 g["identifiers"].add(d["name"])
-        fp = false_positive(catalog, g)
-        g["verdict"] = {"real": fp is None, "rule": fp and fp["id"], "reason": fp and fp["reason"]}
         g["type"] = match_type(catalog, g)
 
     # merge the two halves of one credential (AWS key ID + secret in the same provider block)
     merged, pairs = [], {}
     for g in sorted(groups.values(), key=lambda g: g["id"]):
-        if g["type"].get("pair") and g["verdict"]["real"]:
+        if g["type"].get("pair"):
             key = (g["type"]["id"], frozenset(l["block"] for l in g["locations"]))
             if key in pairs:
                 head = pairs[key]
@@ -515,7 +491,7 @@ def analyse(args):
                     continue  # same name, different value: the env var does not hold this hard-coded secret
                 uses.append({"file": path, "line": idx, "name": n, "context": ctx, "how": how})
         g["uses"], g["searched_names"] = uses, names
-    merged.sort(key=lambda g: (not g["verdict"]["real"], -len(g["locations"]), g["type"].get("name", ""), g["id"]))
+    merged.sort(key=lambda g: (-len(g["locations"]), g["type"].get("name", ""), g["id"]))
     return merged, history_only, catalog
 
 
@@ -541,17 +517,12 @@ def check_cases(root, files, groups, rule_ids):
     out = []
     for path, line_no, expected, rule in cases:
         g, flagged = reported.get((path, line_no), (None, []))
-        real = g is not None and g["verdict"]["real"]
-        if g is None:
-            got = "not reported"
-        elif real:
-            got = "real secret: " + (", ".join(flagged) if flagged else "TruffleHog only")
-        else:
-            got = "false positive: %s%s" % (g["verdict"]["reason"], " (%s)" % ", ".join(flagged) if flagged else "")
+        tier = tier_of(group_rules(g), g["verified"]) if g is not None else None
+        got = "%s: %s" % (tier, ", ".join(flagged) if flagged else "TruffleHog only") if tier else "not reported"
         if expected == "TP":
-            ok = real and (rule in flagged if rule else bool(flagged))
+            ok = g is not None and (rule in flagged if rule else bool(flagged))
         elif expected == "FP":
-            ok = not real
+            ok = tier in (None, "INFO")  # dropped by the scanners, or one scanner only: never shown, never blocks
         else:
             ok = not flagged
         out.append({"file": path, "line": line_no, "expected": expected, "rule": rule, "report": got, "ok": ok})
@@ -562,13 +533,15 @@ def check_cases(root, files, groups, rule_ids):
 
 # ---------------------------------------------------------------- tiers
 
-def tier_of(real, rules, verified):
+def group_rules(g):
+    return g["rules"] | g["detectors"] | {h["rule"] for h in g["history"]}
+
+
+def tier_of(rules, verified):
     gitleaks = any(not r.startswith("trufflehog:") for r in rules)
     trufflehog = any(r.startswith("trufflehog:") for r in rules)
     if verified:
         return "BLOCK"
-    if not real:
-        return "FALSE_POSITIVE"
     return "WARNING" if gitleaks and trufflehog else "INFO"
 
 
@@ -582,9 +555,9 @@ def build(args, groups, history_only, catalog):
     files = tracked_files(args.root)
     secrets = []
     for g in groups:
-        rules = g["rules"] | g["detectors"] | {h["rule"] for h in g["history"]}
-        entry = {"ids": g["ids"], "type": g["type"].get("name", "Unclassified secret"), "verdict": g["verdict"],
-                 "verified": g["verified"], "tier": tier_of(g["verdict"]["real"], rules, g["verified"]),
+        rules = group_rules(g)
+        entry = {"ids": g["ids"], "type": g["type"].get("name", "Unclassified secret"),
+                 "verified": g["verified"], "tier": tier_of(rules, g["verified"]),
                  "rules": rule_order(rules), "uses": g["uses"], "places": []}
         for l in g["locations"]:
             hist = [h for h in g["history"] if h["file"] == l["file"]] or g["history"]
@@ -599,21 +572,16 @@ def build(args, groups, history_only, catalog):
         rules = {x["rule"] for x in entries}
         verified = any(x["verified"] for x in entries)
         probe = {"_value": e["_value"], "rules": rules, "identifiers": set(), "locations": []}
-        fp = false_positive(catalog, probe)
-        verdict = {"real": fp is None, "rule": fp and fp["id"], "reason": fp and fp["reason"]}
         secrets.append({"ids": [gid], "type": match_type(catalog, probe).get("name", "Unclassified secret"),
-                        "verdict": verdict, "verified": verified, "tier": tier_of(verdict["real"], rules, verified),
+                        "verified": verified, "tier": tier_of(rules, verified),
                         "rules": rule_order(rules), "uses": [],
                         "places": [{"file": e["file"], "line": e["line"], "rules": rule_order(rules), "name": None,
                                     "context": "removed from the code, still in git history", "stored_in": "git history",
                                     "introduced": {k: e[k] for k in ("commit", "author", "date")}, "current": False}]})
-    order = {t: i for i, t in enumerate(TIERS + ("FALSE_POSITIVE",))}
+    order = {t: i for i, t in enumerate(TIERS)}
     secrets.sort(key=lambda s: (order[s["tier"]], not s["places"][0]["current"], s["type"], s["ids"][0]))
-    n = 0
-    for s in secrets:
-        if s["tier"] != "FALSE_POSITIVE":
-            n += 1
-            s["ref"] = "S%d" % n
+    for n, s in enumerate(secrets, start=1):
+        s["ref"] = "S%d" % n
     rule_ids = gitleaks_rule_ids(args.root, args.config)
     cases, unmarked = check_cases(args.root, files, groups, rule_ids)
     counts = {t: sum(1 for s in secrets if s["tier"] == t) for t in order}
@@ -658,11 +626,13 @@ def summary(args, report):
     sc, c = report["scope"], report["counts"]
     out = ["## Secrets Gate: %s" % report["gate"], "",
            "Full scan of `%s` at `%s`: the current files and all %s commits of history, Gitleaks (%d rules) and "
-           "TruffleHog with live verification. The gate fails on BLOCK." % (
+           "TruffleHog with live verification." % (
                sc["ref"] or "HEAD", (sc["sha"] or "")[:7] or "HEAD", sc["commits"], len(sc["rules"])), "",
-           "**BLOCK %d · WARNING %d** · INFO %d and %d false positives are listed only in the report "
-           "(artifact `secrets-reports`, file `secrets-gate.sarif`)." % (
-               c["BLOCK"], c["WARNING"], c["INFO"], c["FALSE_POSITIVE"]), ""]
+           "| Tier | Findings | When | Shown | Gate |", "|---|---|---|---|---|",
+           "| BLOCK | %d | %s | below and in the report | fails |" % (c["BLOCK"], TIER_TEXT["BLOCK"]),
+           "| WARNING | %d | %s | below and in the report | passes |" % (c["WARNING"], TIER_TEXT["WARNING"]),
+           "| INFO | %d | %s | report only | passes |" % (c["INFO"], TIER_TEXT["INFO"]), "",
+           "Report: `secrets-gate.sarif` in the `secrets-reports` artifact.", ""]
     for tier in ("BLOCK", "WARNING"):
         rows = [s for s in report["secrets"] if s["tier"] == tier]
         out += ["### %s: %s (%d)" % (tier, TIER_TEXT[tier], len(rows)), ""]
@@ -697,10 +667,8 @@ def sarif(args, report):
             ids = place_rules(s, p)
             added = "added in %s by %s on %s" % ((intro.get("commit") or "?")[:7], intro.get("author", "?"),
                                                  intro.get("date", "?")) if intro else "commit unknown"
-            label = s.get("ref") or "False positive"
             text = "%s %s · %s (%s) · %s · %s · used by: %s" % (
-                label, s["type"], s["tier"], s["verdict"]["reason"] if s["tier"] == "FALSE_POSITIVE" else TIER_TEXT[s["tier"]],
-                ", ".join(ids), added, used_by(args, s, p, md=False))
+                s["ref"], s["type"], s["tier"], TIER_TEXT[s["tier"]], ", ".join(ids), added, used_by(args, s, p, md=False))
             result = {
                 "ruleId": ids[0], "ruleIndex": rule_ids.index(ids[0]), "level": SARIF_LEVEL[s["tier"]],
                 "message": {"text": text},
@@ -713,9 +681,6 @@ def sarif(args, report):
                                "usedBy": used_by(args, s, p, md=False), "storedIn": p.get("stored_in"),
                                "inCurrentFiles": p["current"]},
             }
-            if s["tier"] == "FALSE_POSITIVE":
-                result["suppressions"] = [{"kind": "external", "status": "accepted",
-                                           "justification": s["verdict"]["reason"]}]
             results.append(result)
     cases = report["test_cases"]
     per_rule = []
@@ -789,8 +754,7 @@ def main():
         sys.stdout.write(md + "\n")
 
     c, cases = report["counts"], report["test_cases"]
-    print("Secrets Gate %s: BLOCK %d, WARNING %d, INFO %d, false positives %d" % (
-        report["gate"], c["BLOCK"], c["WARNING"], c["INFO"], c["FALSE_POSITIVE"]))
+    print("Secrets Gate %s: BLOCK %d, WARNING %d, INFO %d" % (report["gate"], c["BLOCK"], c["WARNING"], c["INFO"]))
     print("Test cases: %d/%d as expected" % (sum(1 for x in cases if x["ok"]), len(cases)))
     for x in cases:
         if not x["ok"]:

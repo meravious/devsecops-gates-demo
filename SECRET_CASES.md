@@ -4,9 +4,10 @@ Gitleaks runs only these 7 rules (`.gitleaks.toml`, copied from the v8.30.1 defa
 with a marker comment; a comment-only marker line applies to the next line. All values are fake.
 
 - `expect: TP <rule>`: a real secret. The report must list it as a real secret found by that rule.
-- `expect: FP <rule>`: looks like that rule's target but is not a secret. The report must not list it as a real
-  secret: either Gitleaks drops it (allowlist, entropy, stopwords) or `.github/secret-catalog.json` marks it as a
-  false positive.
+- `expect: FP <rule>`: looks like that rule's target but is not a secret. There are no custom false-positive rules,
+  so this tests the scanners: it passes when Gitleaks drops it (allowlist, entropy, stopwords), or when only one
+  scanner reports it (INFO: report only, never on the Summary page, never blocks). It fails if it reaches WARNING
+  or BLOCK.
 - `expect: GAP`: a real secret that none of the 7 rules catches. Kept so the report shows what the rule set misses.
 
 The Secrets Gate checks every case on each run; the per-rule result is in the run properties (`testCases`) of

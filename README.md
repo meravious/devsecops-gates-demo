@@ -70,20 +70,22 @@ provider's API. The Secrets Gate merges both scanners' findings by value and sor
 | BLOCK | TruffleHog live-verified it, with or without Gitleaks | Summary page and report | fails |
 | WARNING | Gitleaks and TruffleHog both found it, not verified | Summary page and report | passes |
 | INFO | One scanner only: Gitleaks alone, or TruffleHog alone without verification | report only | passes |
-| False positive | Matches a rule in `.github/secret-catalog.json` (never when verified) | report only, suppressed | passes |
+
+There are no custom false-positive rules: whether a value is a secret is left to the scanners (Gitleaks
+allowlists, stopwords and entropy limits; TruffleHog verification).
 
 Every row has the same columns for both scanners: secret, rule ID, location, commit, author, date, and *used by*
 (what in the product reads it). Secrets removed from the code but still in git history are included, with the
 location at that commit.
 
 The report is `secrets-gate.sarif` (SARIF 2.1.0) in the `secrets-reports` artifact: one result per finding and
-place, level `error` / `warning` / `note` for BLOCK / WARNING / INFO, false positives as suppressed results, and
-the columns above in each result's message and properties. Its run properties also hold the test-case check:
-per Gitleaks rule, how many true positives it caught and false positives it kept out, plus the real secrets none
-of the 7 rules catches (see `SECRET_CASES.md`). `gitleaks.sarif` (redacted) is Gitleaks' own output.
+place, level `error` / `warning` / `note` for BLOCK / WARNING / INFO, and the columns above in each result's
+message and properties. Its run properties also hold the test-case check: per Gitleaks rule, how many true
+positives it caught and how many false positives stayed out of BLOCK and WARNING, plus the real secrets none of
+the 7 rules catches (see `SECRET_CASES.md`). `gitleaks.sarif` (redacted) is Gitleaks' own output.
 
 Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-key`, `jwt`, `private-key`,
-`aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults), `.github/secret-catalog.json` (false-positive rules, secret types) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
+`aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults), `.github/secret-catalog.json` (secret type names only) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
 addresses never reach the report or the summary; the script refuses to write output that contains either. The
 unredacted scanner output stays on the runner and is deleted at the end of the job.
 
