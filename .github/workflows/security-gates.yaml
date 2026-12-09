@@ -9,16 +9,18 @@
 #     The job still fails, so the gate result is the same.
 #   - Every report is uploaded as an artifact and summed up on the run's Summary page.
 #   - CodeQL writes SARIF to a file and does not upload it unless the repo variable CODEQL_UPLOAD
-#     is "always" (private repos need GitHub Code Security for the upload).
+#     is "always" (private repos need GitHub Code Security for the upload). It never uploads its database.
 #   - setup-python pins the Python used by Semgrep and the license check.
 #   - TruffleHog gets a second, report-only pass without --only-verified, because the fake
 #     secrets in this repo can never verify.
 #   - TruffleHog and Gitleaks run as containers over the whole codebase (all history plus the current
 #     files) instead of the actions, which only scan the commits of the push or pull request.
+#   - Gitleaks runs only the 7 rules in .gitleaks.toml (generic-api-key, jwt, private-key, aws-access-token,
+#     azure-ad-client-secret, github-pat, npm-access-token).
 #   - The Secrets Gate adds a report (.github/scripts/secret_context.py, rules in .gitleaks.toml and
-#     .github/secret-catalog.json): the Gitleaks findings table with, per secret, a real / false-positive
-#     verdict, what uses it, who is affected if it is rotated, a section per team, and a check against
-#     the test cases marked "expect: TP|FP" in the code. Fixed rules, no AI; report only.
+#     .github/secret-catalog.json): the Gitleaks findings table of real secrets with what uses each one,
+#     secrets only in git history, and a per-rule check against the test cases marked in the code
+#     (SECRET_CASES.md). Fixed rules, no AI; report only.
 # The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
 # as on the page, for readability.
 
@@ -95,10 +97,10 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Secrets Gate report (report only): the Gitleaks findings table plus, for each secret, a
-      # real / false-positive verdict, what uses it, who is affected by rotating it, a section per team
-      # and a check against the test-case markers. Fixed rules, no AI. The unredacted Gitleaks reports
-      # stay in RUNNER_TEMP, are never uploaded and are deleted at the end of the job.
+      # Secrets Gate report (report only): the Gitleaks findings table of real secrets with what uses
+      # each one, secrets only in git history, and a per-rule check against the test-case markers.
+      # Fixed rules, no AI. The unredacted Gitleaks reports stay in RUNNER_TEMP, are never uploaded
+      # and are deleted at the end of the job.
       - name: Secrets Gate report (report only)
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -152,6 +154,7 @@ jobs:
         uses: github/codeql-action/analyze@v3
         with:
           upload: ${{ vars.CODEQL_UPLOAD || 'never' }}
+          upload-database: false
           output: codeql-results
 
       - name: CodeQL summary (report only)

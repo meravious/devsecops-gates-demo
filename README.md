@@ -16,7 +16,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 | `web/package-lock.json` | express 4.17.1, lodash 4.17.15, minimist 1.2.5 (known CVEs) | Trivy SCA |
 | `Dockerfile` | End-of-life base image, relative WORKDIR, ADD, secret in ENV, port 22, root user, no HEALTHCHECK | Trivy image, Hadolint, Checkov |
 | `infra/terraform/main.tf` | Credentials in code, public S3 bucket, SSH/RDP open to 0.0.0.0/0, public unencrypted RDS, unencrypted EBS, IMDSv1 | Checkov, Gitleaks |
-| `app/payments.py`, `web/notify.js`, `infra/terraform/examples.tf`, `infra/keys/`, `k8s/secret.yaml` | Secret test cases, true and false positives (`SECRET_CASES.md`) | Gitleaks, TruffleHog, Secrets Gate report |
+| `app/payments.py`, `app/graph_client.py`, `web/notify.js`, `web/.npmrc`, `scripts/publish.sh`, `infra/terraform/examples.tf`, `infra/keys/`, `k8s/secret.yaml` | Secret test cases per Gitleaks rule, true and false positives (`SECRET_CASES.md`) | Gitleaks, TruffleHog, Secrets Gate report |
 | `k8s/deployment.yaml` | Privileged, root, host network/PID/IPC, docker.sock mount, added capabilities, `latest` tag, secret in env | Checkov |
 
 `web/package-lock.json` is hand-written and lists only the three direct packages. It is enough for Trivy;
@@ -26,7 +26,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 
 | Gate | Tools | Fails when |
 |---|---|---|
-| Secrets | TruffleHog (`--only-verified`), Gitleaks | A verified secret (TruffleHog) or any leak (Gitleaks) |
+| Secrets | TruffleHog (`--only-verified`), Gitleaks (7 rules, `.gitleaks.toml`) | A verified secret (TruffleHog) or any leak (Gitleaks) |
 | SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
 | Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
@@ -65,18 +65,15 @@ commits of the push or pull request. The Secrets Gate then writes a report to th
 `secret-context.md` / `secret-context.json` in `secrets-reports`):
 
 - **Findings table** (the Gitleaks table, without email): secret, rule, location, commit, author, date, plus
-  *used by* (what in the product reads it) and *if rotated* (who is affected).
-- **By team:** one collapsible section per team: where the secret sits in their code, what reads it, which other
-  teams must rotate it at the same time, impact and steps.
-- **False positives:** flagged values that are not secrets, with the reason.
+  *used by* (what in the product reads it). Flagged values that are not secrets are left out.
 - **Only in git history:** secrets removed from the code but still exposed.
-- **Test cases:** the report checked against the `expect: TP|FP` markers in the code (see `SECRET_CASES.md`).
+- **Test cases:** per Gitleaks rule, how many true positives it caught and false positives it kept out, plus the
+  real secrets none of the 7 rules catches (see `SECRET_CASES.md`).
 
-Fixed rules only, no AI: `.gitleaks.toml` (default rules plus passwords, secrets and connection strings assigned
-to a literal), `.github/secret-catalog.json` (path → team, false-positive rules, secret type → impact and steps; the
-teams are demo names) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
+Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-key`, `jwt`, `private-key`,
+`aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults), `.github/secret-catalog.json` (false-positive rules, secret types) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
 addresses never reach the report; the script refuses to write output that contains either. The gate rule is
-unchanged: any Gitleaks finding fails it, false positives included; the report only explains them.
+unchanged: any Gitleaks finding fails it, false positives included.
 
 ## Changes from the OWASP example
 
@@ -85,8 +82,8 @@ Gate rules are unchanged. The changes only make every tool run and report:
 - `runs-on` reads the `RUNNER` variable.
 - Within a gate, later tools run even when an earlier one fails. The job still fails.
 - Each gate uploads its reports and writes a summary.
-- CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`) and uses the
-  `security-extended` query suite.
+- CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`), never uploads its database,
+  and uses the `security-extended` query suite.
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
 - TruffleHog and Gitleaks run as containers over all history and the current files (the actions only scan the
   commits of the push), and TruffleHog runs a second time, report only, without `--only-verified`.
