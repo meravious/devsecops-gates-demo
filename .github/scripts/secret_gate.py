@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Secrets Gate: merge Gitleaks and TruffleHog findings, tier each row, write SARIF and a summary.
 
-A row is one place (file and line) of one secret. Its tier comes from what flagged that line:
+Both scanners read the same commits: a pull request's commits, a push's commits, or all history on a manual run.
+A row is one place (file and line) of one secret, in a file those commits changed.
+Its tier comes from what flagged that line:
   BLOCK    TruffleHog live-verified the secret (the gate fails)
   WARNING  a Gitleaks rule and a TruffleHog detector both flagged the line
   INFO     one scanner only
@@ -58,6 +60,11 @@ def read_repo():
     return repo
 
 
+def changed(base):
+    """Files changed since the base commit (None: no base, every file counts)."""
+    return set(filter(None, git("diff", "--name-only", "-z", base, "HEAD").split("\0"))) if base else None
+
+
 def load(path):
     """Findings from a JSON array (Gitleaks) or JSON lines (TruffleHog)."""
     with open(path, encoding="utf-8") as fh:
@@ -93,12 +100,13 @@ def collect(args, repo):
         return secrets.setdefault(short_id(value), {"values": [value], "flags": {}, "history": [],
                                                     "verified": False, "pair": None})
 
-    for f in load(args.gitleaks_files):
-        secret(f["Secret"])["flags"].setdefault((rel(f["File"]), f["StartLine"]), set()).add(f["RuleID"])
-    for f in load(args.gitleaks_history):
-        secret(f["Secret"])["history"].append({"commit": f["Commit"], "author": author(f.get("Author")),
-                                               "date": f["Date"][:10], "file": rel(f["File"]),
-                                               "line": f["StartLine"], "rule": f["RuleID"]})
+    for f in load(args.gitleaks):
+        s, path = secret(f["Secret"]), rel(f["File"])
+        line = line_of(repo.get(path, []), f["Secret"], f["StartLine"])
+        if line:
+            s["flags"].setdefault((path, line), set()).add(f["RuleID"])
+        s["history"].append({"commit": f["Commit"], "author": author(f.get("Author")), "date": f["Date"][:10],
+                             "file": path, "line": line or f["StartLine"], "rule": f["RuleID"]})
     for f in load(args.trufflehog):
         src, rule = f["SourceMetadata"]["Data"]["Git"], "trufflehog:" + f["DetectorName"]
         raw, raw2, path = f.get("Raw") or "", f.get("RawV2") or "", rel(src["file"])
@@ -140,14 +148,15 @@ def join(secrets):
                 merge(secrets, a, b)
 
 
-def places(s, repo):
-    """Every current line holding the secret: the lines scanners flagged, plus copies they did not flag."""
+def places(s, repo, scope):
+    """Every current line holding the secret: the lines scanners flagged, plus copies they did not flag
+    in the changed files."""
     found = {place: set(rules) for place, rules in s["flags"].items()}
     for value in s["values"]:
         if len(value) < 6 or "\n" in value:
             continue
         for path, lines in repo.items():
-            if path.endswith(".md") or path in SKIP:
+            if path.endswith(".md") or path in SKIP or (scope is not None and path not in scope):
                 continue
             for n, text in enumerate(lines, 1):
                 if value in text:
@@ -194,10 +203,10 @@ def secret_type(rules):
     return next((TYPES[r] for r in sorted(rules) if r in TYPES), "Generic secret")
 
 
-def report_rows(secrets, repo):
+def report_rows(secrets, repo, scope):
     """One row per place of each secret, most severe first; secrets numbered S1, S2, ..."""
     entries = []
-    found_by = {key: places(s, repo) for key, s in secrets.items()}
+    found_by = {key: places(s, repo, scope) for key, s in secrets.items()}
     stored = {place for found in found_by.values() for place in found}
     for key, s in secrets.items():
         rules = set().union(*s["flags"].values(), {h["rule"] for h in s["history"]})
@@ -227,15 +236,15 @@ def report_rows(secrets, repo):
     return out
 
 
-def check_cases(repo, rows, rule_ids):
-    """Compare the report with the 'expect: TP|FP <rule>' and 'expect: GAP' markers in the code."""
+def check_cases(repo, rows, rule_ids, scope):
+    """Compare the report with the 'expect: TP|FP <rule>' and 'expect: GAP' markers in the changed files."""
     at = {}
     for r in rows:
         if r["current"]:
             at.setdefault((r["file"], r["line"]), []).append(r)
     cases = []
     for path, lines in sorted(repo.items()):
-        if path.endswith(".md") or path in SKIP:
+        if path.endswith(".md") or path in SKIP or (scope is not None and path not in scope):
             continue
         for n, text in enumerate(lines, 1):
             m = MARKER.search(text)
@@ -266,7 +275,9 @@ def link(args, path, line):
 def summary(args, report):
     """Markdown for the run's Summary page: tier counts, then the BLOCK and WARNING rows."""
     c = report["counts"]
-    out = ["## Secrets Gate: %s" % report["gate"], "",
+    scope = report["scope"]
+    commits = "commits %s..%s" % (scope["base"][:7], scope["sha"][:7]) if scope["base"] else "all history"
+    out = ["## Secrets Gate: %s" % report["gate"], "", "Scanned: %s (%s commits)." % (commits, scope["commits"]), "",
            "| Tier | Rows | When | Shown | Gate |", "|---|---|---|---|---|"]
     for t, shown, gate in (("BLOCK", "below", "fails"), ("WARNING", "below", "passes"), ("INFO", "report only", "passes")):
         out.append("| %s | %d | %s | %s | %s |" % (t, c[t], TIERS[t], shown, gate))
@@ -323,9 +334,9 @@ def sarif(args, report):
 def main():
     """Read the scanner reports, build the report, write it, and fail on BLOCK when asked."""
     p = argparse.ArgumentParser(description="Secrets Gate")
-    p.add_argument("--gitleaks-files", required=True, help="Gitleaks JSON for the current files")
-    p.add_argument("--gitleaks-history", required=True, help="Gitleaks JSON for all git history")
-    p.add_argument("--trufflehog", required=True, help="TruffleHog JSON lines from a git scan")
+    p.add_argument("--gitleaks", required=True, help="Gitleaks JSON from a git scan of the commits")
+    p.add_argument("--trufflehog", required=True, help="TruffleHog JSON lines from a git scan of the same commits")
+    p.add_argument("--base", default="", help="last commit not scanned (empty: all history)")
     p.add_argument("--config", default=".gitleaks.toml")
     p.add_argument("--repo-url", default="")
     p.add_argument("--sha", default="")
@@ -335,15 +346,16 @@ def main():
     p.add_argument("--fail-on-block", action="store_true")
     args = p.parse_args()
 
-    repo = read_repo()
+    repo, scope = read_repo(), changed(args.base)
     secrets = collect(args, repo)
     join(secrets)
-    rows = report_rows(secrets, repo)
+    rows = report_rows(secrets, repo, scope)
     rule_ids = re.findall(r'(?m)^id\s*=\s*"([^"]+)"', "\n".join(repo.get(args.config, [])))
     counts = {t: sum(r["tier"] == t for r in rows) for t in TIERS}
     report = {"gate": "FAILED" if counts["BLOCK"] else "PASSED", "counts": counts, "rows": rows,
-              "test_cases": check_cases(repo, rows, rule_ids),
-              "scope": {"ref": args.ref, "sha": args.sha, "commits": git("rev-list", "--count", "HEAD").strip(),
+              "test_cases": check_cases(repo, rows, rule_ids, scope),
+              "scope": {"ref": args.ref, "base": args.base, "sha": args.sha,
+                        "commits": git("rev-list", "--count", args.base + "..HEAD" if args.base else "HEAD").strip(),
                         "rules": rule_ids}}
 
     md = summary(args, report)
