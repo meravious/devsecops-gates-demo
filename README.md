@@ -46,14 +46,14 @@ verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed da
 
 1. **Runner.** On an enterprise-managed (EMU) account, personal repositories cannot use GitHub-hosted runners,
    so jobs on `ubuntu-latest` will wait forever. Register a self-hosted Linux runner on this repo and set the
-   repository variable `RUNNER` to its label (for example `self-hosted`). The runner needs Docker, `jq`,
-   `python3` and internet access to GitHub (including the spaCy model release), Docker Hub, PyPI, semgrep.dev and the Trivy database.
+   repository variable `RUNNER` to its label (for example `self-hosted`). The runner needs Docker, `jq`, `curl`,
+   `python3` and internet access to GitHub (scanner releases and the spaCy model), Docker Hub, PyPI, semgrep.dev and the Trivy database.
    Treat it as a throwaway: these workflows build and scan deliberately vulnerable code.
 2. **CodeQL upload.** Private repositories need GitHub Code Security to upload results. Without it the
    workflow keeps the SARIF file as an artifact. If the repo has it, set the variable `CODEQL_UPLOAD` to `always`.
 3. **Push protection** may block the push because of the fake AWS key pair. They are fake; choose
    "It's used in tests" to allow it, or delete them from `infra/terraform/main.tf`.
-4. **Gitleaks** needs no licence key on a personal account. It does on an organisation account.
+4. **Gitleaks** runs as its release binary, so it needs no licence key (only `gitleaks-action` does, on organisation accounts).
 
 ## Reading the reports
 
@@ -61,16 +61,17 @@ In the Actions tab each gate is its own workflow (Secrets Gate, Data Gate, SAST 
 IaC Gate). Open a gate's run:
 
 - **Summary page:** one section per tool listing each finding (for secrets, only BLOCK and WARNING; for data,
-  only WARNING).
+  only WARNING). Checkov prints its findings in the job log instead.
 - **Artifacts** (bottom of the summary page): that gate's reports, with the raw JSON / SARIF / text from each
   tool: `secrets-reports`, `data-reports`, `sast-reports`, `sca-reports`, `container-reports` or `iac-reports`.
-- **Job logs:** the evaluate steps print why each gate failed.
+- **Job logs:** the failing step says why the gate failed.
 
 ## Secrets Gate
 
 Gitleaks and TruffleHog scan the **whole codebase**: every commit of history plus the current files, not only the
 commits of the push or pull request. TruffleHog keeps live verification on: it checks each candidate against the
-provider's API.
+provider's API. Both run as their release binaries, downloaded in the workflow and checked against the release
+checksums: no containers, and not the actions, which scan only the commits of the push.
 
 Both scanners run a fixed list. TruffleHog runs only the detectors that match a Gitleaks rule
 (`--include-detectors` in the workflow); it has no detector for `generic-api-key`:
@@ -106,10 +107,10 @@ The report is `secrets-gate.sarif` (SARIF 2.1.0) in the `secrets-reports` artifa
 place, level `error` / `warning` / `note` for BLOCK / WARNING / INFO, and the columns above in each result's
 message and properties. Its run properties also hold the test-case check: per Gitleaks rule, how many true
 positives it caught and how many false positives stayed out of BLOCK and WARNING, plus the real secrets none of
-the 7 rules catches (see `SECRET_CASES.md`). `gitleaks.sarif` (redacted) is Gitleaks' own output.
+the 7 rules catches (see `SECRET_CASES.md`).
 
 Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-key`, `jwt`, `private-key`,
-`aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults), `.github/secret-catalog.json` (secret type names only) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
+`aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults) and `.github/scripts/secret_gate.py` (Python standard library). Secret values and email
 addresses never reach the report or the summary; the script refuses to write output that contains either. The
 unredacted scanner output stays on the runner and is deleted at the end of the job.
 
@@ -154,12 +155,12 @@ any Gitleaks finding. The other changes only make every tool run and report:
 - One workflow file per gate instead of one file with all gates, and no summary job.
 - `runs-on` reads the `RUNNER` variable.
 - Within a gate, later tools run even when an earlier one fails. The job still fails.
-- Each gate uploads its reports and writes a summary.
+- Each gate uploads its reports.
 - CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`), never uploads its database,
   and uses the `security-extended` query suite.
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
-- TruffleHog and Gitleaks run as containers over all history and the current files (the actions only scan the
-  commits of the push). TruffleHog reports verified and unverified results, so the Secrets Gate can tier them.
+- TruffleHog and Gitleaks run as release binaries over all history and the current files (the actions only scan
+  the commits of the push). TruffleHog reports verified and unverified results, so the Secrets Gate can tier them.
 - The Data Gate is new (see above).
 - `workflow_dispatch` lets you start a run by hand.
 

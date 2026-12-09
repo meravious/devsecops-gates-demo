@@ -1,20 +1,5 @@
-# SAST Gate
-# One of six gate workflows (secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate), based on
-# the OWASP DevSecOps Guideline, Build > Security Gates > GitHub Actions:
-# https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions
-# Each gate is its own workflow: its run is the gate result, and its Summary page shows only this gate.
-#
-# Changes from the page's example, all so that every tool runs and leaves a report you can read:
-#   - runs-on reads the repo variable RUNNER (default ubuntu-latest). Managed (EMU) personal repos
-#     cannot use GitHub-hosted runners; set RUNNER to your self-hosted runner label.
-#   - Later tools still run when an earlier one fails (`if: ${{ !cancelled() }}`). The job still fails.
-#   - Every report is uploaded as an artifact and summed up on the run's Summary page.
-#   - CodeQL writes SARIF to a file and does not upload it unless the repo variable CODEQL_UPLOAD
-#     is "always" (private repos need GitHub Code Security for the upload). It never uploads its database.
-#   - setup-python pins the Python used by Semgrep.
-# The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
-# as on the page, for readability.
-
+# SAST Gate: CodeQL (report only) and Semgrep (fails on any ERROR finding).
+# CodeQL uploads results only when the repo variable CODEQL_UPLOAD is "always" (needs GitHub Code Security).
 name: SAST Gate
 
 on:
@@ -42,62 +27,37 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@v3
         with:
           languages: javascript, python
           queries: security-extended
 
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@v3
         with:
           upload: ${{ vars.CODEQL_UPLOAD || 'never' }}
           upload-database: false
           output: codeql-results
 
-      - name: CodeQL summary (report only)
+      - name: Semgrep
+        if: ${{ !cancelled() }}
+        run: |
+          pip install --quiet semgrep
+          semgrep scan --config p/security-audit --config p/secrets --config p/owasp-top-ten --json --output semgrep.json .
+
+      - name: Check results (fails on any Semgrep ERROR)
         if: ${{ !cancelled() }}
         run: |
           {
-            echo "### CodeQL findings"
-            echo '```'
-            for f in codeql-results/*.sarif; do
-              [ -f "$f" ] || continue
-              jq -r '.runs[].results[] | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "$f"
-            done
-            echo '```'
+            echo "### CodeQL"
+            jq -r '.runs[].results[] | "- \(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' codeql-results/*.sarif || echo "no CodeQL report"
+            echo "### Semgrep"
+            jq -r '.results[] | "- \(.extra.severity) \(.check_id) \(.path):\(.start.line)"' semgrep.json
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run Semgrep
-        if: ${{ !cancelled() }}
-        run: |
-          python3 -m pip install --quiet semgrep
-          semgrep scan --config p/security-audit --config p/secrets --config p/owasp-top-ten \
-            --json --output semgrep.json .
-
-      - name: Check SAST Results
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          if [ ! -f semgrep.json ]; then
-            echo "semgrep.json is missing: failing closed"
-            exit 1
-          fi
           ERRORS=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' semgrep.json)
-          ALL=$(jq '.results | length' semgrep.json)
-          {
-            echo "### Semgrep: $ALL findings, $ERRORS at ERROR (gate fails on any ERROR)"
-            echo '```'
-            jq -r '.results[] | "\(.extra.severity)  \(.check_id)  \(.path):\(.start.line)"' semgrep.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$ERRORS" -gt 0 ]; then
-            echo "SAST gate failed: $ERRORS ERROR-severity findings"
-            jq -r '.results[] | select(.extra.severity == "ERROR") | "\(.check_id) \(.path):\(.start.line)"' semgrep.json
-            exit 1
-          fi
+          echo "Semgrep ERROR findings: $ERRORS"
+          [ "$ERRORS" -eq 0 ]
 
-      - name: Upload SAST reports
+      - name: Upload reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
@@ -105,4 +65,3 @@ jobs:
           path: |
             semgrep.json
             codeql-results/
-          if-no-files-found: warn

@@ -1,18 +1,4 @@
-# SCA Gate
-# One of six gate workflows (secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate), based on
-# the OWASP DevSecOps Guideline, Build > Security Gates > GitHub Actions:
-# https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions
-# Each gate is its own workflow: its run is the gate result, and its Summary page shows only this gate.
-#
-# Changes from the page's example, all so that every tool runs and leaves a report you can read:
-#   - runs-on reads the repo variable RUNNER (default ubuntu-latest). Managed (EMU) personal repos
-#     cannot use GitHub-hosted runners; set RUNNER to your self-hosted runner label.
-#   - Later tools still run when an earlier one fails (`if: ${{ !cancelled() }}`). The job still fails.
-#   - Every report is uploaded as an artifact and summed up on the run's Summary page.
-#   - setup-python pins the Python used by the license check.
-# The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
-# as on the page, for readability.
-
+# SCA Gate: Trivy on the dependency files (fails on CRITICAL or HIGH) and a licence check (fails on GPL / AGPL).
 name: SCA Gate
 
 on:
@@ -36,64 +22,37 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run Trivy SCA Scan
+      - name: Trivy (fails on CRITICAL or HIGH)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          format: 'json'
-          output: 'trivy-sca-results.json'
-          vuln-type: 'library'
-          severity: 'CRITICAL,HIGH'
+          scan-type: fs
+          scan-ref: .
+          vuln-type: library
+          severity: CRITICAL,HIGH
+          format: table
+          output: trivy-sca.txt
+          exit-code: '1'
 
-      - name: Evaluate SCA Gate
+      - name: Licence check (fails on GPL / AGPL, LGPL allowed)
         if: ${{ !cancelled() }}
         run: |
-          if [ ! -f trivy-sca-results.json ]; then
-            echo "trivy-sca-results.json is missing: failing closed"
-            exit 1
-          fi
-          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' trivy-sca-results.json)
-          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' trivy-sca-results.json)
-          {
-            echo "### Trivy SCA: $CRITICAL critical, $HIGH high (gate fails on any)"
-            echo '```'
-            jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | "\(.Severity)  \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion // "no fix")  \(.VulnerabilityID)  (\($t))"' trivy-sca-results.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
-            echo "SCA gate failed: $CRITICAL critical, $HIGH high"
-            exit 1
-          fi
+          python -m venv .venv-licenses && . .venv-licenses/bin/activate
+          pip install --quiet -r requirements.txt pip-licenses
+          pip-licenses --format=markdown --output-file=licenses.md
+          DENIED=$(grep -E '(^|[^L])GPL|Affero|General Public License v[23]' licenses.md | grep -vE 'Lesser|LGPL' || true)
+          echo "$DENIED"
+          [ -z "$DENIED" ]
 
-      - name: License Compliance Check
+      - name: Summary
         if: ${{ !cancelled() }}
         run: |
-          python3 -m venv .venv-licenses
-          . .venv-licenses/bin/activate
-          pip install --quiet -r requirements.txt
-          pip install --quiet pip-licenses
-          pip-licenses --format=json --output-file=licenses.json
-          DENY_RE='(^|[^L])GPL|Affero|General Public License v[23]'
-          DENIED=$(jq -r --arg re "$DENY_RE" '.[] | select((.License | test($re)) and ((.License | test("Lesser|LGPL")) | not)) | "\(.Name) \(.Version): \(.License)"' licenses.json)
-          {
-            echo "### Licenses (gate fails on GPL / AGPL, LGPL allowed)"
-            echo '```'
-            jq -r '.[] | "\(.Name) \(.Version): \(.License)"' licenses.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$DENIED" ]; then
-            echo "License gate failed. Denied licenses:"
-            echo "$DENIED"
-            exit 1
-          fi
+          { echo "### Trivy"; echo '```'; cat trivy-sca.txt; echo '```'; echo "### Licences"; cat licenses.md; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload SCA reports
+      - name: Upload reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: sca-reports
           path: |
-            trivy-sca-results.json
-            licenses.json
-          if-no-files-found: warn
+            trivy-sca.txt
+            licenses.md

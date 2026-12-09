@@ -1,17 +1,5 @@
-# Container Gate
-# One of six gate workflows (secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate), based on
-# the OWASP DevSecOps Guideline, Build > Security Gates > GitHub Actions:
-# https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions
-# Each gate is its own workflow: its run is the gate result, and its Summary page shows only this gate.
-#
-# Changes from the page's example, all so that every tool runs and leaves a report you can read:
-#   - runs-on reads the repo variable RUNNER (default ubuntu-latest). Managed (EMU) personal repos
-#     cannot use GitHub-hosted runners; set RUNNER to your self-hosted runner label.
-#   - Later tools still run when an earlier one fails (`if: ${{ !cancelled() }}`). The job still fails.
-#   - Every report is uploaded as an artifact and summed up on the run's Summary page.
-# The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
-# as on the page, for readability.
-
+# Container Gate: build the image, Trivy on the image (fails on CRITICAL or HIGH), Hadolint on the Dockerfile
+# (fails on error level).
 name: Container Gate
 
 on:
@@ -31,62 +19,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Container Image
+      - name: Build image
         run: docker build -t app-under-test:${{ github.sha }} .
 
-      - name: Run Trivy Container Scan
+      - name: Trivy (fails on CRITICAL or HIGH)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: 'app-under-test:${{ github.sha }}'
-          format: 'json'
-          output: 'trivy-container-results.json'
-          severity: 'CRITICAL,HIGH,MEDIUM'
+          image-ref: app-under-test:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          format: table
+          output: trivy-image.txt
+          exit-code: '1'
 
-      - name: Evaluate Container Gate
-        if: ${{ !cancelled() }}
-        run: |
-          if [ ! -f trivy-container-results.json ]; then
-            echo "trivy-container-results.json is missing: failing closed"
-            exit 1
-          fi
-          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' trivy-container-results.json)
-          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' trivy-container-results.json)
-          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "MEDIUM")] | length' trivy-container-results.json)
-          {
-            echo "### Trivy image: $CRITICAL critical, $HIGH high, $MEDIUM medium (gate fails on critical or high)"
-            echo '```'
-            jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | select(.Severity != "MEDIUM") | "\(.Severity)  \(.PkgName) \(.InstalledVersion)  \(.VulnerabilityID)  (\($t))"' trivy-container-results.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
-            echo "Container gate failed: $CRITICAL critical, $HIGH high ($MEDIUM medium reported only)"
-            exit 1
-          fi
-
-      - name: Dockerfile Best Practices (Hadolint)
+      - name: Hadolint (fails on error level)
         if: ${{ !cancelled() }}
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
           failure-threshold: error
-          output-file: hadolint-results.txt
+          output-file: hadolint.txt
 
-      - name: Hadolint summary (report only)
+      - name: Summary
         if: ${{ !cancelled() }}
         run: |
-          {
-            echo "### Hadolint (gate fails on error level)"
-            echo '```'
-            cat hadolint-results.txt 2>/dev/null || echo "no hadolint output file"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Trivy image"; echo '```'; cat trivy-image.txt; echo '```'
+            echo "### Hadolint"; echo '```'; cat hadolint.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload container reports
+      - name: Upload reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: container-reports
           path: |
-            trivy-container-results.json
-            hadolint-results.txt
-          if-no-files-found: warn
+            trivy-image.txt
+            hadolint.txt
