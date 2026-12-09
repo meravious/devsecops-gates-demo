@@ -1,0 +1,13 @@
+{
+  "_comment": "Data Gate rules (.github/scripts/data_gate.py). Only these Presidio data types are scanned. A finding is WARNING when Presidio's score reaches warning_at (the check in 'why' passed), INFO when it is at least min_score, and dropped below that. PERSON and LOCATION are not scanned: on code, name and place recognition mostly matches identifiers.",
+  "language": "en",
+  "spacy_model": "en_core_web_sm",
+  "min_score": 0.4,
+  "entities": {
+    "CREDIT_CARD": {"warning_at": 1.0, "why": "card number that passes the Luhn checksum"},
+    "IBAN_CODE": {"warning_at": 1.0, "why": "IBAN whose check digits (mod 97) are valid"},
+    "US_SSN": {"warning_at": 0.85, "why": "SSN in a valid number range, with an SSN word on the line"},
+    "EMAIL_ADDRESS": {"warning_at": 1.0, "why": "email address with a real top-level domain"},
+    "PHONE_NUMBER": {"warning_at": 0.75, "why": "valid phone number for its region, with a phone word on the line"}
+  }
+}

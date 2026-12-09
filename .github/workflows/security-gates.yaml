@@ -23,6 +23,11 @@
 #     not verified), INFO (one scanner only, not verified). The Summary page shows BLOCK and WARNING;
 #     every finding is in secrets-gate.sarif (SARIF 2.1.0) in the secrets-reports artifact, with a
 #     per-rule check against the test cases marked in the code (SECRET_CASES.md).
+#   - The Data Gate (not on the page) looks for personal and regulated data in the current files with
+#     Microsoft Presidio (.github/scripts/data_gate.py, rules in .github/data-gate.json, fixed rules, no AI):
+#     WARNING (the data type's check passed: checksum, valid range, or a matching word on the line),
+#     INFO (weaker match). No BLOCK: personal data cannot be live-verified. It reports and passes; the
+#     report is data-gate.sarif in the data-reports artifact, with the test cases in DATA_CASES.md.
 # The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
 # as on the page, for readability.
 
@@ -119,6 +124,43 @@ jobs:
           path: |
             secrets-gate.sarif
             gitleaks.sarif
+          if-no-files-found: warn
+
+  data-gate:
+    name: Data Gate
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # git blame gives each finding's commit, author name and date
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Presidio with pinned versions. The small English spaCy model supplies the words around a match
+      # (context); PERSON and LOCATION are not scanned.
+      - name: Install Presidio
+        run: |
+          python3 -m pip install --quiet presidio-analyzer==2.2.366 spacy==3.8.18 phonenumbers==9.0.45 \
+            https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+
+      # Data Gate: every line of the current files, only the data types in .github/data-gate.json:
+      #   WARNING  the type's check passed (score at or above its threshold)  -> Summary page
+      #   INFO     weaker match                                                -> report only
+      # Matched values are never written. Add --fail-on-warning to make WARNING fail the gate.
+      - name: Data Gate (report only)
+        run: |
+          python3 .github/scripts/data_gate.py --root . --config .github/data-gate.json \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ref "$GITHUB_REF_NAME" \
+            --sarif data-gate.sarif --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload data reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-reports
+          path: data-gate.sarif
           if-no-files-found: warn
 
   sast-gate:
@@ -384,7 +426,7 @@ jobs:
   security-gate-summary:
     name: Security Gate Summary
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
-    needs: [secrets-gate, sast-gate, sca-gate, container-gate, iac-gate]
+    needs: [secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate]
     if: always()
     steps:
       - name: Check Gate Results
@@ -394,6 +436,7 @@ jobs:
             echo "| Gate | Result |"
             echo "|---|---|"
             echo "| Secrets | ${{ needs.secrets-gate.result == 'success' && 'PASSED' || 'FAILED' }} |"
+            echo "| Data | ${{ needs.data-gate.result == 'success' && 'PASSED' || 'FAILED' }} |"
             echo "| SAST | ${{ needs.sast-gate.result == 'success' && 'PASSED' || 'FAILED' }} |"
             echo "| SCA | ${{ needs.sca-gate.result == 'success' && 'PASSED' || 'FAILED' }} |"
             echo "| Container | ${{ needs.container-gate.result == 'success' && 'PASSED' || 'FAILED' }} |"

@@ -17,6 +17,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 | `Dockerfile` | End-of-life base image, relative WORKDIR, ADD, secret in ENV, port 22, root user, no HEALTHCHECK | Trivy image, Hadolint, Checkov |
 | `infra/terraform/main.tf` | Credentials in code, public S3 bucket, SSH/RDP open to 0.0.0.0/0, public unencrypted RDS, unencrypted EBS, IMDSv1 | Checkov, Gitleaks |
 | `app/payments.py`, `app/graph_client.py`, `web/notify.js`, `web/.npmrc`, `scripts/publish.sh`, `infra/terraform/examples.tf`, `infra/keys/`, `k8s/secret.yaml` | Secret test cases per Gitleaks rule, true and false positives (`SECRET_CASES.md`) | Gitleaks, TruffleHog, Secrets Gate report |
+| `app/customers.py`, `web/seed.js` | Personal-data test cases per data type, true and false positives (`DATA_CASES.md`) | Data Gate (Presidio) |
 | `k8s/deployment.yaml` | Privileged, root, host network/PID/IPC, docker.sock mount, added capabilities, `latest` tag, secret in env | Checkov |
 
 `web/package-lock.json` is hand-written and lists only the three direct packages. It is enough for Trivy;
@@ -27,6 +28,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 | Gate | Tools | Fails when |
 |---|---|---|
 | Secrets | TruffleHog (6 detectors, live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
+| Data (not on the OWASP page) | Presidio (5 data types, `.github/data-gate.json`), Data Gate | Never: report only (`--fail-on-warning` makes WARNING fail it) |
 | SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
 | Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
@@ -34,14 +36,14 @@ Every file has planted flaws, so every gate should fail and every tool should le
 | Summary | | Any gate failed, was cancelled or skipped |
 
 What to expect on the first run: Secrets passes with WARNING findings, because fake secrets can never
-verify, so nothing reaches BLOCK. The other four gates fail.
+verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed data). The other four gates fail.
 
 ## Before the first run
 
 1. **Runner.** On an enterprise-managed (EMU) account, personal repositories cannot use GitHub-hosted runners,
    so jobs on `ubuntu-latest` will wait forever. Register a self-hosted Linux runner on this repo and set the
    repository variable `RUNNER` to its label (for example `self-hosted`). The runner needs Docker, `jq`,
-   `python3` and internet access to GitHub, Docker Hub, PyPI, semgrep.dev and the Trivy database.
+   `python3` and internet access to GitHub (including the spaCy model release), Docker Hub, PyPI, semgrep.dev and the Trivy database.
    Treat it as a throwaway: this workflow builds and scans deliberately vulnerable code.
 2. **CodeQL upload.** Private repositories need GitHub Code Security to upload results. Without it the
    workflow keeps the SARIF file as an artifact. If the repo has it, set the variable `CODEQL_UPLOAD` to `always`.
@@ -55,7 +57,7 @@ Open the workflow run in the Actions tab.
 
 - **Summary page:** one table of gate results, plus one section per tool listing each finding (for secrets,
   only BLOCK and WARNING).
-- **Artifacts** (bottom of the summary page): `secrets-reports`, `sast-reports`, `sca-reports`,
+- **Artifacts** (bottom of the summary page): `secrets-reports`, `data-reports`, `sast-reports`, `sca-reports`,
   `container-reports`, `iac-reports` with the raw JSON / SARIF / text from each tool.
 - **Job logs:** the evaluate steps print why each gate failed.
 
@@ -106,6 +108,39 @@ Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-k
 addresses never reach the report or the summary; the script refuses to write output that contains either. The
 unredacted scanner output stays on the runner and is deleted at the end of the job.
 
+## Data Gate
+
+Secret scanners look for credentials: known prefixes or random strings that a provider can verify. Personal and
+regulated data (card numbers, IBANs, national IDs, email addresses, phone numbers) has neither, so it gets its own
+gate. [Microsoft Presidio](https://github.com/microsoft/presidio) reads every line of the current files and looks
+only for the data types in `.github/data-gate.json`. Each type has a fixed threshold on Presidio's score:
+
+| Data type | WARNING when (score) | Check behind the score |
+|---|---|---|
+| `CREDIT_CARD` | 1.00 | the number passes the Luhn checksum |
+| `IBAN_CODE` | 1.00 | the IBAN check digits (mod 97) are valid |
+| `US_SSN` | 0.85 | the number is in a range that is issued, and an SSN word is on the line |
+| `EMAIL_ADDRESS` | 1.00 | the address has a real top-level domain |
+| `PHONE_NUMBER` | 0.75 | the number is valid for its region, and a phone word (`phone`, `mobile`, `number`, …) is on the line |
+
+| Tier | When | Where it shows | Gate |
+|---|---|---|---|
+| WARNING | the type's check passed (score at or above its threshold) | Summary page and report | passes |
+| INFO | weaker match (score 0.40 or more, below the threshold) | report only | passes |
+
+There is no BLOCK tier: personal data cannot be live-verified, so nothing proves a match is real data rather than
+a realistic sample. Add `--fail-on-warning` to the Data Gate step to make WARNING fail the gate. `PERSON` and
+`LOCATION` are not scanned: on code, name and place recognition mostly matches identifiers.
+
+Each row has data type, location, score, why, commit, author and date. Matched values are never written: the
+report names a value by the first 12 hex digits of its SHA-256, and the script refuses to write output that
+contains a matched value or an email address. The report is `data-gate.sarif` (SARIF 2.1.0) in the
+`data-reports` artifact, level `warning` / `note` for WARNING / INFO, with the test-case check in its run
+properties (see `DATA_CASES.md`). Only the current files are scanned, not git history.
+
+Fixed rules only, no AI and no network calls: Presidio's pattern recognizers, checksums and context words, with
+pinned versions (presidio-analyzer 2.2.366, spaCy 3.8.18 with `en_core_web_sm` 3.8.0, phonenumbers 9.0.45).
+
 ## Changes from the OWASP example
 
 Gate rules are unchanged except Secrets, which fails only on BLOCK (a live-verified secret) instead of on
@@ -119,6 +154,7 @@ any Gitleaks finding. The other changes only make every tool run and report:
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
 - TruffleHog and Gitleaks run as containers over all history and the current files (the actions only scan the
   commits of the push). TruffleHog reports verified and unverified results, so the Secrets Gate can tier them.
+- The Data Gate is new (see above). The summary job also checks it.
 - `workflow_dispatch` lets you start a run by hand.
 
 Actions are pinned to tags, as on the OWASP page. Pin them to full commit SHAs before using this
