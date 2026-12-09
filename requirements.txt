@@ -1,0 +1,9 @@
+# Deliberately old versions with known CVEs (Trivy SCA and container scan).
+# All are pure-Python wheels so the license check can pip install them on Python 3.12.
+Flask==0.12.2
+Jinja2==2.10
+requests==2.19.1
+urllib3==1.23
+Django==2.2.10
+# GPL-2.0 licensed: trips the license gate (pip-licenses)
+pylint==3.3.1

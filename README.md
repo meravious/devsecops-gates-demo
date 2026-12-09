@@ -1,2 +1,74 @@
 # devsecops-gates-demo
-Deliberately vulnerable test repo for the OWASP security-gates GitHub Actions workflow. Do not deploy.
+
+**Deliberately vulnerable. Keep this repository private. Never run, install or deploy anything in it.**
+
+This repository tests the GitHub Actions security-gates workflow from the
+[OWASP DevSecOps Guideline, Security Gates](https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions).
+Every file has planted flaws, so every gate should fail and every tool should leave a report.
+
+## Files and the tools that should flag them
+
+| File | Planted flaws | Expected to flag it |
+|---|---|---|
+| `app/app.py` | Command injection, SQL injection, template injection, path traversal, pickle, eval, SSRF, open redirect, MD5, Flask debug, fake secrets | CodeQL (python), Semgrep, Gitleaks |
+| `web/server.js` | Command injection, XSS, path traversal, eval, prototype pollution, open redirect, fake secret | CodeQL (javascript), Semgrep |
+| `requirements.txt` | Flask 0.12.2, Jinja2 2.10, requests 2.19.1, urllib3 1.23, Django 2.2.10 (known CVEs); pylint (GPL-2.0) | Trivy SCA, license check |
+| `web/package-lock.json` | express 4.17.1, lodash 4.17.15, minimist 1.2.5 (known CVEs) | Trivy SCA |
+| `Dockerfile` | End-of-life base image, relative WORKDIR, ADD, secret in ENV, port 22, root user, no HEALTHCHECK | Trivy image, Hadolint, Checkov |
+| `infra/terraform/main.tf` | Credentials in code, public S3 bucket, SSH/RDP open to 0.0.0.0/0, public unencrypted RDS, unencrypted EBS, IMDSv1 | Checkov, Gitleaks |
+| `k8s/deployment.yaml` | Privileged, root, host network/PID/IPC, docker.sock mount, added capabilities, `latest` tag, secret in env | Checkov |
+
+`web/package-lock.json` is hand-written and lists only the three direct packages. It is enough for Trivy;
+`npm ci` will not work with it.
+
+## Gates and pass rules (from the OWASP page)
+
+| Gate | Tools | Fails when |
+|---|---|---|
+| Secrets | TruffleHog (`--only-verified`), Gitleaks | A verified secret (TruffleHog) or any leak (Gitleaks) |
+| SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
+| SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
+| Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
+| IaC | Checkov | Any failed check |
+| Summary | | Any gate failed, was cancelled or skipped |
+
+What to expect on the first run: Secrets fails on Gitleaks; TruffleHog's gated step passes, because fake
+secrets can never verify. Its report-only step lists them anyway. The other four gates fail.
+
+## Before the first run
+
+1. **Runner.** On an enterprise-managed (EMU) account, personal repositories cannot use GitHub-hosted runners,
+   so jobs on `ubuntu-latest` will wait forever. Register a self-hosted Linux runner on this repo and set the
+   repository variable `RUNNER` to its label (for example `self-hosted`). The runner needs Docker, `jq`,
+   `python3` and internet access to GitHub, Docker Hub, PyPI, semgrep.dev and the Trivy database.
+   Treat it as a throwaway: this workflow builds and scans deliberately vulnerable code.
+2. **CodeQL upload.** Private repositories need GitHub Code Security to upload results. Without it the
+   workflow keeps the SARIF file as an artifact. If the repo has it, set the variable `CODEQL_UPLOAD` to `always`.
+3. **Push protection** may block the push because of the fake AWS key pair. They are fake; choose
+   "It's used in tests" to allow it, or delete them from `infra/terraform/main.tf`.
+4. **Gitleaks** needs no licence key on a personal account. It does on an organisation account.
+
+## Reading the reports
+
+Open the workflow run in the Actions tab.
+
+- **Summary page:** one table of gate results, plus one section per tool listing each finding.
+- **Artifacts** (bottom of the summary page): `secrets-reports`, `sast-reports`, `sca-reports`,
+  `container-reports`, `iac-reports` with the raw JSON / SARIF / text from each tool.
+- **Job logs:** the evaluate steps print why each gate failed.
+
+## Changes from the OWASP example
+
+Gate rules are unchanged. The changes only make every tool run and report:
+
+- `runs-on` reads the `RUNNER` variable.
+- Within a gate, later tools run even when an earlier one fails. The job still fails.
+- Each gate uploads its reports and writes a summary.
+- CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`) and uses the
+  `security-extended` query suite.
+- `actions/setup-python` fixes the Python version for Semgrep and the licence check.
+- TruffleHog runs a second time, report only, without `--only-verified`.
+- `workflow_dispatch` lets you start a run by hand.
+
+Actions are pinned to tags, as on the OWASP page. Pin them to full commit SHAs before using this
+workflow anywhere real.
