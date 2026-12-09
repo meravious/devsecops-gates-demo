@@ -7,28 +7,39 @@ This repository tests the GitHub Actions security gates from the
 one workflow file per gate in `.github/workflows/`.
 Every file has planted flaws, so every gate should fail and every tool should leave a report.
 
+## Where the vulnerable code lives
+
+`main` holds only the gates: `.github/`, `.gitleaks.toml` and the docs. The vulnerable code lives on the branch
+`vulnerable-code`, in a pull request into `main` that stays open. **Never merge it.** Each push to that branch
+reruns every gate on the pull request, so the PR's checks and run summaries show what each tool finds. Gate
+changes go in the same pull request, because a pull request runs the workflows from its own branch.
+
 ## Files and the tools that should flag them
 
 | File | Planted flaws | Expected to flag it |
 |---|---|---|
 | `app/app.py` | Command injection, SQL injection, template injection, path traversal, pickle, eval, SSRF, open redirect, MD5, Flask debug, fake secrets | CodeQL (python), Semgrep, Gitleaks |
+| `app/admin.py` | Command injection, unsafe YAML load, XXE, marshal deserialization, template injection, predictable token, SHA-1 password hash, TLS verification off, any SSH host key, `mktemp`, Flask debug, fake secrets | CodeQL (python), Semgrep, Gitleaks, TruffleHog |
 | `web/server.js` | Command injection, XSS, path traversal, eval, prototype pollution, open redirect, fake secret | CodeQL (javascript), Semgrep |
-| `requirements.txt` | Flask 0.12.2, Jinja2 2.10, requests 2.19.1, urllib3 1.23, Django 2.2.10 (known CVEs); pylint (GPL-2.0) | Trivy SCA, license check |
-| `web/package-lock.json` | express 4.17.1, lodash 4.17.15, minimist 1.2.5 (known CVEs) | Trivy SCA |
-| `Dockerfile` | End-of-life base image, relative WORKDIR, ADD, secret in ENV, port 22, root user, no HEALTHCHECK | Trivy image, Hadolint, Checkov |
+| `web/upload.js` | Command injection, path traversal, NoSQL injection, ReDoS, SSRF, JWT decoded without verification, CORS reflecting any origin with credentials, insecure cookie, fake secrets | CodeQL (javascript), Semgrep, Gitleaks, TruffleHog |
+| `requirements.txt` | Flask 0.12.2, Jinja2 2.10, requests 2.19.1, urllib3 1.23, Django 2.2.10, Werkzeug 0.15.3, PyJWT 1.7.1, paramiko 2.4.1 (known CVEs); pylint (GPL-2.0) | Trivy SCA, license check |
+| `web/package-lock.json` | express 4.17.1, lodash 4.17.15, minimist 1.2.5, jsonwebtoken 8.5.1, axios 0.21.1, node-fetch 2.6.0, mongodb 3.1.13 (known CVEs) | Trivy SCA |
+| `Dockerfile` | End-of-life base image, relative WORKDIR, ADD, secret in ENV, unpinned apt packages, world-writable files, port 22, root user, no HEALTHCHECK | Trivy image, Hadolint, Checkov |
 | `infra/terraform/main.tf` | Credentials in code, public S3 bucket, SSH/RDP open to 0.0.0.0/0, public unencrypted RDS, unencrypted EBS, IMDSv1 | Checkov, Gitleaks |
-| `app/payments.py`, `app/graph_client.py`, `web/notify.js`, `web/.npmrc`, `scripts/publish.sh`, `infra/terraform/examples.tf`, `infra/keys/`, `k8s/secret.yaml` | Secret test cases per Gitleaks rule, true and false positives (`SECRET_CASES.md`) | Gitleaks, TruffleHog, Secrets Gate report |
+| `infra/terraform/iam.tf` | `*:*` IAM policy on a user, KMS key without rotation, CloudTrail without log validation or encryption, all ports open, public EKS endpoint, deprecated Lambda runtime, database password in Lambda env | Checkov |
+| `app/payments.py`, `app/graph_client.py`, `app/admin.py`, `web/notify.js`, `web/upload.js`, `web/.npmrc`, `scripts/publish.sh`, `infra/terraform/examples.tf`, `infra/terraform/iam.tf`, `infra/keys/`, `k8s/secret.yaml` | Secret test cases per Gitleaks rule, true and false positives (`SECRET_CASES.md`) | Gitleaks, TruffleHog, Secrets Gate report |
 | `app/customers.py`, `web/seed.js` | Personal-data test cases per data type, true and false positives (`DATA_CASES.md`) | Data Gate (Presidio) |
 | `k8s/deployment.yaml` | Privileged, root, host network/PID/IPC, docker.sock mount, added capabilities, `latest` tag, secret in env | Checkov |
+| `k8s/cronjob.yaml` | `cluster-admin` bound to the default service account, host root mounted, host network, root, privilege escalation, `latest` tag | Checkov |
 
-`web/package-lock.json` is hand-written and lists only the three direct packages. It is enough for Trivy;
+`web/package-lock.json` is hand-written and lists only the direct packages. It is enough for Trivy;
 `npm ci` will not work with it.
 
 ## Gates and pass rules (from the OWASP page)
 
 | Gate | Workflow file | Tools | Fails when |
 |---|---|---|---|
-| Secrets | `secrets-gate.yaml` | TruffleHog action (6 detectors, live verification), Gitleaks action (7 rules, `.gitleaks.toml`), both over all history and the current files, Secrets Gate report | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
+| Secrets | `secrets-gate.yaml` | TruffleHog action (6 detectors, live verification), Gitleaks action (7 rules, `.gitleaks.toml`), both over the changed commits only, Secrets Gate report | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
 | Data (not on the OWASP page) | `data-gate.yaml` | Presidio (5 data types, `.github/data-gate.json`), Data Gate | Never: report only (`--fail-on-warning` makes WARNING fail it) |
 | SAST | `sast-gate.yaml` | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | `sca-gate.yaml` | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
@@ -39,7 +50,7 @@ Each file holds one job, runs on every push to `main` or `develop`, every pull r
 (`workflow_dispatch`). Its run is the gate result; there is no summary job across gates. To require all gates
 before merging, make each gate's job a required status check.
 
-What to expect on the first run: Secrets passes with WARNING findings, because fake secrets can never
+What to expect on the pull request: Secrets passes with WARNING findings, because fake secrets can never
 verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed data). The other four gates fail.
 
 ## Before the first run
@@ -66,16 +77,21 @@ IaC Gate). Open a gate's run:
 
 ## Secrets Gate
 
-Gitleaks and TruffleHog scan the **whole codebase**: every commit of history plus the current files, not only the
-commits of the push or pull request. TruffleHog keeps live verification on: it checks each candidate against the
-provider's API.
+Gitleaks and TruffleHog scan **only the changes**, the way both actions do on their own:
+
+| Event | Commits scanned |
+|---|---|
+| push to `main` or `develop` | Only the commits in that push (`before..after`). A single-commit push scans just that commit. A new branch scans all its history. |
+| pull request into `main` | Only the pull request's commits (`base..head`). `gitleaks-action` lists them through the GitHub API, so it needs `GITHUB_TOKEN` and `pull-requests: read`. |
+| `workflow_dispatch` (manual run) | All commits reachable from the checked-out branch. |
+
+TruffleHog keeps live verification on: it checks each candidate against the provider's API.
 
 | Step | What it does |
 |---|---|
-| `trufflesecurity/trufflehog@v3.97.9` | The gate: all history (`head` is the commit under test, no `base`), `--results=verified`. Fails on a live-verified secret. |
-| `gitleaks/gitleaks-action@v2` | Installs Gitleaks 8.30.1 (`GITLEAKS_CONFIG: .gitleaks.toml`) and checks the commits of the push. Report only. |
-| Scan the whole codebase | `gitleaks git` (history) and `gitleaks dir` (current files) with `--config .gitleaks.toml`, and TruffleHog from the action's own image (`ghcr.io/trufflesecurity/trufflehog:3.97.9`) with every result as JSON. The action prints only to the log, so this run gives the report its data. |
-| `.github/scripts/secret_gate.py` | Merges both scanners into the report below. Also fails on BLOCK. |
+| `trufflesecurity/trufflehog@v3.97.9` | The gate: `--results=verified`. Fails on a live-verified secret. |
+| `gitleaks/gitleaks-action@v2` | Gitleaks 8.30.1 with `.gitleaks.toml`. Report only. It also leaves the `gitleaks` binary for the next step. |
+| Secrets Gate report | The actions print only to the log, so this step reruns both scanners on the same commits with JSON output (`gitleaks git --log-opts base..head`, and TruffleHog from the action's own image), then `.github/scripts/secret_gate.py` merges them into the report below. Also fails on BLOCK. The raw output holds the secret values and is deleted when the step ends. |
 
 Both scanners run a fixed list. TruffleHog runs only the detectors that match a Gitleaks rule
 (`--include-detectors` in the workflow); it has no detector for `generic-api-key`:
@@ -104,8 +120,8 @@ There are no custom false-positive rules: whether a value is a secret is left to
 allowlists, stopwords and entropy limits; TruffleHog verification).
 
 Every row has the same columns for both scanners: secret, rule ID, location, commit, author, date, and *used by*
-(what in the product reads it). Secrets removed from the code but still in git history are included, with the
-location at that commit.
+(what in the product reads it). Rows are limited to the files the scanned commits changed. A secret those commits
+added and then removed is still a row, with its location at that commit.
 
 The report is `secrets-gate.sarif` (SARIF 2.1.0) in the `secrets-reports` artifact: one result per finding and
 place, level `error` / `warning` / `note` for BLOCK / WARNING / INFO, and the columns above in each result's
@@ -116,8 +132,7 @@ the 7 rules catches (see `SECRET_CASES.md`).
 Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-key`, `jwt`, `private-key`,
 `aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults)
 and `.github/scripts/secret_gate.py` (Python standard library). Secret values and email addresses never reach the
-report or the summary; the script refuses to write output that contains either. The unredacted scanner output
-stays on the runner and is deleted at the end of the job.
+report or the summary; the script refuses to write output that contains either.
 
 ## Data Gate
 
@@ -163,8 +178,8 @@ any Gitleaks finding. The other changes only make every tool run and report:
 - CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`), never uploads its database,
   and uses the `security-extended` query suite.
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
-- TruffleHog and Gitleaks scan all history and the current files instead of the push's commits. TruffleHog
-  reports verified and unverified results, so the Secrets Gate can tier them.
+- The Secrets Gate reruns TruffleHog and Gitleaks on the same commits with JSON output, so the report can tier
+  verified and unverified results.
 - The Data Gate is new (see above).
 - `workflow_dispatch` lets you start a run by hand.
 
