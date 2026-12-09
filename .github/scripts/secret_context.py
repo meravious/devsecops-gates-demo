@@ -5,11 +5,11 @@ Builds on the Gitleaks findings table (rule, location, commit, author, date) and
 only (no AI, no network):
   * a verdict per finding: real secret, or false positive with the reason (catalog false_positive_rules)
   * where the secret sits in the product and what uses it (parsers for Python, JS, Terraform, Kubernetes, Dockerfile)
-  * who is affected if it is rotated (catalog secret_types) and which team owns each place (catalog components)
+  * the type of each secret (catalog secret_types)
   * a check of the report against the test-case markers in the code ("expect: TP" / "expect: FP")
 
 Inputs : Gitleaks JSON for the working tree and for git history (unredacted, kept out of artifacts),
-         TruffleHog JSON lines (optional), .github/secret-catalog.json, CODEOWNERS (optional).
+         TruffleHog JSON lines (optional), .github/secret-catalog.json.
 Outputs: Markdown and JSON. Secret values and email addresses are never written: a secret is named by the
          first 12 hex digits of its SHA-256, and the script refuses to write output containing either.
 
@@ -17,7 +17,6 @@ Python standard library only.
 """
 import argparse
 import ast
-import fnmatch
 import hashlib
 import json
 import math
@@ -124,28 +123,6 @@ def read_text(root, path, cache={}):
 def line_at(root, path, line_no):
     lines = read_text(root, path) or []
     return lines[line_no - 1] if 0 < line_no <= len(lines) else ""
-
-
-def parse_codeowners(root):
-    for candidate in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
-        lines = read_text(root, candidate)
-        if lines is not None:
-            rules = []
-            for line in lines:
-                parts = line.split("#", 1)[0].split()
-                if parts:
-                    rules.append((parts[0], [o for o in parts[1:] if not EMAIL_RE.fullmatch(o)]))
-            return rules
-    return []
-
-
-def codeowners_for(rules, path):
-    match = None
-    for pattern, owners in rules:
-        pat = pattern.lstrip("/") + ("*" if pattern.endswith("/") else "")
-        if fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(path, pat + "/*") or ("/" not in pat and fnmatch.fnmatch(os.path.basename(path), pat)):
-            match = owners
-    return match
 
 
 # ---------------------------------------------------------------- where it sits in the product
@@ -368,15 +345,7 @@ def match_type(catalog, group):
             return t
         if t.get("value_regex") and re.search(t["value_regex"], group["_value"]):
             return t
-    return {"id": "unclassified", "name": "Unclassified secret", "impact_short": "Unknown"}
-
-
-def component_for(catalog, codeowners, path):
-    owners = codeowners_for(codeowners, path)
-    for c in catalog.get("components", []):
-        if any(fnmatch.fnmatch(path, p) for p in c.get("paths", [])):
-            return c.get("component", "?"), ", ".join(owners) if owners else c.get("owner", "unowned")
-    return "unmapped", ", ".join(owners) if owners else "unowned"
+    return {"id": "unclassified", "name": "Unclassified secret"}
 
 
 # ---------------------------------------------------------------- analysis
@@ -386,7 +355,6 @@ def analyse(args):
     files = tracked_files(root)
     tracked = set(files)
     catalog = load_json(args.catalog, {})
-    codeowners = parse_codeowners(root)
     copies = image_copies(root, files)
     groups = {}
 
@@ -441,7 +409,7 @@ def analyse(args):
         value, seen = g["_value"], set()
         if len(value) >= 6 and "\n" not in value:
             for path in files:
-                if path in SKIP_FILES:
+                if path in SKIP_FILES or path.endswith(".md"):
                     continue
                 for idx, text in enumerate(read_text(root, path) or [], start=1):
                     col = text.find(value)
@@ -452,7 +420,6 @@ def analyse(args):
                 seen.add((path, line_no, line_at(root, path, line_no).find(value.splitlines()[0]) if value else -1))
         for path, line_no, col in sorted(seen):
             d = describe(root, path, line_no, col, copies)
-            d["component"], d["owner"] = component_for(catalog, codeowners, path)
             d.update(file=path, line=line_no, rules=sorted(g["found"].get((path, line_no), [])) or ["same value"])
             g["locations"].append(d)
             if d["name"]:
@@ -505,8 +472,6 @@ def analyse(args):
                     continue  # env var declaration; its value or secretKeyRef line is listed instead
                 ctx = describe(root, path, idx, None, [])["context"]
                 uses.append({"file": path, "line": idx, "name": n, "context": ctx, "how": classify_use(path, text, ctx)})
-        for u in uses:
-            u["component"], u["owner"] = component_for(catalog, codeowners, u["file"])
         g["uses"], g["searched_names"] = uses, names
     merged.sort(key=lambda g: (not g["verdict"]["real"], -len(g["locations"]), g["type"].get("name", ""), g["id"]))
     return merged, history_only, catalog
@@ -553,15 +518,10 @@ def build(args, groups, history_only, catalog):
     secrets, n = [], 0
     for g in groups:
         t = g["type"]
-        note = None
-        for prefix, text in sorted((t.get("prefix_notes") or {}).items(), key=lambda kv: -len(kv[0])):
-            if g["_value"].startswith(prefix):
-                note = text
-                break
         entry = {"ids": g["ids"], "type": t.get("name", "Unclassified secret"), "verdict": g["verdict"],
                  "rules": sorted(g["rules"]) + sorted(g["detectors"]),
-                 "if_rotated": note or t.get("impact_short", ""), "steps": t.get("rotate", ""),
-                 "uses": g["uses"], "places": []}
+                 "uses": g["uses"],
+                 "places": []}
         if g["verdict"]["real"]:
             n += 1
             entry["ref"] = "S%d" % n
@@ -609,66 +569,26 @@ def used_by(args, s, place):
 
 def markdown(args, report):
     real = [s for s in report["secrets"] if s["verdict"]["real"]]
-    fps = [s for s in report["secrets"] if not s["verdict"]["real"]]
     places = sum(len(s["places"]) for s in real)
-    teams = {}
-    for s in real:
-        for p in s["places"] + s["uses"]:
-            for o in p["owner"].split(", "):
-                teams.setdefault(o, [])
-                if s not in teams[o]:
-                    teams[o].append(s)
     verified = sum(1 for s in report["secrets"] for r in s["rules"] if r.endswith("(verified)"))
     sc = report["scope"]
     out = ["## Secrets Gate report", "",
            "Full scan of `%s` at `%s`: the current files and all %s commits of history. Fixed rules, no AI "
            "(`.gitleaks.toml`, `.github/secret-catalog.json`). Secret values and email addresses are never shown." % (
                sc["ref"] or "HEAD", (sc["sha"] or "")[:7] or "HEAD", sc["commits"]), "",
-           "**%d real secrets in %d places** · %d teams affected · %d flagged values are false positives · "
-           "%d only in git history · TruffleHog verified: %d" % (
-               len(real), places, len(teams), len(fps), len(report["history_only"]), verified), "",
-           "| Secret | Rule ID | Location | Commit | Author | Date | Used by | If rotated | Team |",
-           "|---|---|---|---|---|---|---|---|---|"]
+           "**%d real secrets in %d places** · %d only in git history · TruffleHog verified: %d" % (
+               len(real), places, len(report["history_only"]), verified), "",
+           "| Secret | Rule ID | Location | Commit | Author | Date | Used by |",
+           "|---|---|---|---|---|---|---|"]
     for s in real:
         for p in s["places"]:
             intro = p["introduced"] or {}
-            out.append("| %s %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            out.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
                 s["ref"], cell(s["type"]), cell(", ".join(p["rules"])), link(args, p["file"], p["line"]),
                 commit_link(args, intro.get("commit")), cell(intro.get("author", "—")), intro.get("date", "—"),
-                cell(used_by(args, s, p)), cell(s["if_rotated"]), cell(p["owner"])))
+                cell(used_by(args, s, p))))
+    out.append("")
 
-    out += ["", "### By team", ""]
-    for team in sorted(teams):
-        mine = teams[team]
-        n_places = sum(1 for s in mine for p in s["places"] if team in p["owner"].split(", "))
-        out += ["<details><summary><b>%s</b> · %d secret%s · %d place%s in your code</summary>" % (
-            team, len(mine), "" if len(mine) == 1 else "s", n_places, "" if n_places == 1 else "s"), ""]
-        for s in mine:
-            yours = [p for p in s["places"] if team in p["owner"].split(", ")]
-            others = {}
-            for p in s["places"]:
-                if team not in p["owner"].split(", "):
-                    others.setdefault(p["owner"], []).append("`%s:%d`" % (p["file"], p["line"]))
-            reads = [u for u in s["uses"] if team in u["owner"].split(", ")]
-            out.append("**%s %s**" % (s["ref"], s["type"]))
-            if yours:
-                out.append("- Stored in your code: " + "; ".join("%s (%s; also in %s)" % (
-                    link(args, p["file"], p["line"]), p["context"], p["stored_in"]) for p in yours))
-            if reads:
-                out.append("- Read by your code: " + "; ".join("%s %s" % (link(args, u["file"], u["line"]), u["how"]) for u in reads))
-            if others:
-                out.append("- Rotate together with: " + "; ".join("%s (%s)" % (o, ", ".join(v)) for o, v in sorted(others.items())))
-            out.append("- If rotated: " + s["if_rotated"])
-            out.append("- Steps: " + s["steps"])
-            out.append("")
-        out += ["</details>", ""]
-
-    if fps:
-        out += ["### False positives (flagged, not real secrets)", "", "| Rule ID | Location | Reason |", "|---|---|---|"]
-        for s in fps:
-            for p in s["places"]:
-                out.append("| %s | %s | %s |" % (cell(", ".join(p["rules"])), link(args, p["file"], p["line"]), cell(s["verdict"]["reason"])))
-        out.append("")
     if report["history_only"]:
         out += ["### Only in git history (removed from the code, still exposed)", "",
                 "| Rule ID | Location (at that commit) | Commit | Author | Date | Verdict |", "|---|---|---|---|---|---|"]
