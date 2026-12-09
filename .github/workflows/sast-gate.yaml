@@ -15,7 +15,7 @@ permissions:
 jobs:
   sast-gate:
     name: SAST Gate
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read

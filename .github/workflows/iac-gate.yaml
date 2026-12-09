@@ -14,7 +14,7 @@ permissions:
 jobs:
   iac-gate:
     name: IaC Gate
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 

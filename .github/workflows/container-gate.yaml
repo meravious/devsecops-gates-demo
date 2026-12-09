@@ -15,7 +15,7 @@ permissions:
 jobs:
   container-gate:
     name: Container Gate
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 

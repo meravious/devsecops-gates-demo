@@ -15,7 +15,7 @@ permissions:
 jobs:
   data-gate:
     name: Data Gate
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
