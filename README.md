@@ -28,7 +28,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 
 | Gate | Workflow file | Tools | Fails when |
 |---|---|---|---|
-| Secrets | `secrets-gate.yaml` | TruffleHog action (6 detectors, live verification, all history), Gitleaks action (7 rules, `.gitleaks.toml`, report only) | A secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
+| Secrets | `secrets-gate.yaml` | TruffleHog action (6 detectors, live verification), Gitleaks action (7 rules, `.gitleaks.toml`, report only), both over all history and the current files | A secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
 | Data (not on the OWASP page) | `data-gate.yaml` | Presidio (5 data types, `.github/data-gate.json`), Data Gate | Never: report only (`--fail-on-warning` makes WARNING fail it) |
 | SAST | `sast-gate.yaml` | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | `sca-gate.yaml` | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
@@ -60,17 +60,20 @@ IaC Gate). Open a gate's run:
 - **Summary page:** one section per tool listing each finding (for data, only WARNING). TruffleHog shows its
   findings as annotations, and Checkov prints its findings in the job log.
 - **Artifacts** (bottom of the summary page): that gate's reports, with the raw JSON / SARIF / text from each
-  tool: `gitleaks-results.sarif`, `data-reports`, `sast-reports`, `sca-reports`, `container-reports` or `iac-reports`.
+  tool: `secrets-reports`, `data-reports`, `sast-reports`, `sca-reports`, `container-reports` or `iac-reports`.
 - **Job logs:** the failing step says why the gate failed.
 
 ## Secrets Gate
 
-Both scanners run through their official actions, so the gate only passes or fails:
+Both scanners run through their official actions over the **whole codebase**: all git history plus the current
+files. The gate fails only on a secret TruffleHog live-verifies; everything else is report only.
 
-- **TruffleHog** (`trufflesecurity/trufflehog@v3.97.9`) scans **all git history** (`head` is set to the commit
-  under test, with no `base`), not only the commits of the push. Live verification is on, and it reports only
-  `--results=verified`, so it fails the gate only when a secret works against its provider's API. Findings show
-  as annotations on the run. It runs only the 6 detectors that match a Gitleaks rule:
+- **TruffleHog** (`trufflesecurity/trufflehog@v3.97.9`) runs twice over all history (`head` is the commit under
+  test and there is no `base`, so it does not stop at the commits of the push). Live verification is on.
+  - *Gate:* `--results=verified`, so it fails only when a secret works against its provider's API.
+  - *Report:* every result (verified, unknown, unverified) as an annotation on the run; it never fails the job.
+
+  It runs only the 6 detectors that match a Gitleaks rule:
 
   | Gitleaks rule | TruffleHog detector |
   |---|---|
@@ -82,12 +85,14 @@ Both scanners run through their official actions, so the gate only passes or fai
   | `private-key` | `PrivateKey` |
   | `generic-api-key` | none |
 
-- **Gitleaks** (`gitleaks/gitleaks-action@v2`, Gitleaks 8.30.1, the 7 rules in `.gitleaks.toml`) reports only
-  (`continue-on-error`). It scans the commits of the push or pull request, or all history when run by hand. Its
-  findings are on the Summary page and, redacted, in the `gitleaks-results.sarif` artifact.
+- **Gitleaks** runs only the 7 rules in `.gitleaks.toml` (`GITLEAKS_CONFIG` for the action, `--config` for the
+  commands). `gitleaks/gitleaks-action@v2` installs Gitleaks 8.30.1 and scans the commits of the push; on its
+  own it scans all history only when run by hand. The next step uses that same Gitleaks to scan all history
+  (`gitleaks git`) and the current files (`gitleaks dir`). The Summary page lists every finding in the current
+  files and counts the ones in history; both redacted reports are in the `secrets-reports` artifact.
 
-The fake secrets in this repository can never verify, so the gate passes. `SECRET_CASES.md` lists what each
-scanner catches.
+The fake secrets in this repository can never verify, so the gate passes with findings in the report.
+`SECRET_CASES.md` lists what each scanner catches.
 
 ## Data Gate
 
@@ -133,7 +138,8 @@ any Gitleaks finding. The other changes only make every tool run and report:
 - CodeQL saves SARIF as an artifact instead of uploading (see `CODEQL_UPLOAD`), never uploads its database,
   and uses the `security-extended` query suite.
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
-- TruffleHog scans all history instead of the push's commits, with `--results=verified`, and Gitleaks reports only.
+- TruffleHog and Gitleaks scan all history and the current files instead of the push's commits. The gate fails
+  only on a secret TruffleHog verifies; Gitleaks reports only.
 - The Data Gate is new (see above).
 - `workflow_dispatch` lets you start a run by hand.
 
