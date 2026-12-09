@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Secrets Gate report.
+"""Secrets Gate: merges Gitleaks and TruffleHog findings, sorts them into tiers and writes the report.
 
-Builds on the Gitleaks findings table (rule, location, commit, author, date) and adds, with fixed rules
-only (no AI, no network):
-  * a verdict per finding: real secret, or false positive with the reason (catalog false_positive_rules)
-  * where the secret sits in the product and what uses it (parsers for Python, JS, Terraform, Kubernetes, Dockerfile)
-  * the type of each secret (catalog secret_types)
-  * a check of the report against the test-case markers in the code, per Gitleaks rule
-    ("expect: TP <rule>", "expect: FP <rule>", "expect: GAP" = real secret no rule catches)
+Every finding gets one row (secret, rule ID, location, commit, author, date, used by) and a tier:
+  BLOCK    TruffleHog live-verified the secret (with or without Gitleaks): the gate fails
+  WARNING  Gitleaks and TruffleHog both found it, TruffleHog could not verify it
+  INFO     only one scanner found it (Gitleaks alone, or TruffleHog alone without verification)
+Values that match a catalog false_positive_rule are reported as suppressed, not tiered.
+Fixed rules only (no AI); the only network calls are TruffleHog's own verification, in the workflow.
 
-Inputs : Gitleaks JSON for the working tree and for git history (unredacted, kept out of artifacts),
-         TruffleHog JSON lines (optional), .github/secret-catalog.json.
-Outputs: Markdown and JSON. Secret values and email addresses are never written: a secret is named by the
-         first 12 hex digits of its SHA-256, and the script refuses to write output containing either.
+Also, per finding: where the secret sits in the product and what uses it (parsers for Python, JS, Terraform,
+Kubernetes, Dockerfile), its type (catalog secret_types), and a check of the result against the test-case
+markers in the code ("expect: TP <rule>", "expect: FP <rule>", "expect: GAP" = real secret no rule catches).
+
+Inputs : Gitleaks JSON for the working tree and for git history, TruffleHog JSON lines from a git scan
+         (all history, with verification), .github/secret-catalog.json. All unredacted: keep them out of artifacts.
+Outputs: SARIF 2.1.0 with every finding (the report), and a Markdown summary with only BLOCK and WARNING.
+         Secret values and email addresses are never written: a secret is named by the first 12 hex digits
+         of its SHA-256, and the script refuses to write output containing either.
 
 Python standard library only.
 """
@@ -29,11 +33,20 @@ from collections import Counter
 
 EMAIL_RE = re.compile(r"<?[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>?")
 PATH_PREFIXES = ("/repo/", "/src/", "/pwd/", "./")
-CODE_EXT = (".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".sh")
+APP_CODE_EXT = (".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx")
+CODE_EXT = APP_CODE_EXT + (".sh",)
 KEY_EXT = (".pem", ".key", ".p12", ".pfx", ".jks", ".ppk")
 SKIP_FILES = (".gitleaks.toml", ".github/secret-catalog.json", ".github/scripts/secret_context.py")
 GENERIC_NAMES = {"value", "password", "passwd", "pwd", "secret", "key", "token", "api_key", "apikey"}
-IDENT_BEFORE_VALUE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"']?$")
+IDENT_BEFORE_VALUE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"'`]{0,3}$")
+TIERS = ("BLOCK", "WARNING", "INFO")
+TIER_TEXT = {
+    "BLOCK": "live-verified by TruffleHog",
+    "WARNING": "found by Gitleaks and TruffleHog, not verified",
+    "INFO": "found by one scanner only, not verified",
+    "FALSE_POSITIVE": "false positive",
+}
+SARIF_LEVEL = {"BLOCK": "error", "WARNING": "warning", "INFO": "note", "FALSE_POSITIVE": "note"}
 IDENT_BEFORE_URL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"']?[A-Za-z][A-Za-z0-9+.-]*://[^\"'\s]*$")
 MARKER_RE = re.compile(r"(?:#|//)\s*expect:\s*(TP|FP|GAP)\b(?:[ \t]+([a-z][a-z0-9-]*[a-z0-9]))?")
 # Settings a framework reads by itself, so no line of the app's own code references them.
@@ -303,10 +316,10 @@ def describe(root, path, line_no, col, copies):
 
 
 SINKS = [
+    (re.compile(r"jwt\.(sign|verify|encode|decode)|\.sign\(|\.verify\("), "signs or verifies tokens"),
     (re.compile(r"\bres\.(json|send|write|end)\(|\breturn\b"), "returned in an HTTP response"),
     (re.compile(r"console\.(log|info|warn|error)|\bprint\(|logging\.|logger\."), "written to logs"),
     (re.compile(r"process\.env|os\.environ|getenv\("), "read from the environment"),
-    (re.compile(r"jwt\.(sign|verify|encode|decode)|\.sign\(|\.verify\("), "signs or verifies tokens"),
     (re.compile(r"requests\.|fetch\(|axios|https?\.request|headers"), "sent to another service"),
     (re.compile(r"\bfile\("), "reads the key file"),
 ]
@@ -363,7 +376,7 @@ def analyse(args):
         gid = short_id(value)
         if gid not in groups:
             groups[gid] = {"id": gid, "_value": value, "rules": set(), "detectors": set(), "found": {},
-                           "locations": [], "identifiers": set(), "history": []}
+                           "locations": [], "identifiers": set(), "history": [], "verified": False}
         return groups[gid]
 
     for f in load_json(args.gitleaks, []):
@@ -373,26 +386,47 @@ def analyse(args):
             g["rules"].add(f.get("RuleID", "?"))
             g["found"].setdefault((path, f.get("StartLine", 0)), set()).add(f.get("RuleID", "?"))
 
+    # TruffleHog git scan: every commit, so each result names the commit that added the secret. A result
+    # whose value is still in that file today is also a finding in the current files.
+    history = []
     for f in load_json_lines(args.trufflehog):
         meta = (f.get("SourceMetadata") or {}).get("Data") or {}
-        fs = meta.get("Filesystem") or meta.get("Git") or {}
-        path, raw = rel(fs.get("file", "")), f.get("Raw") or ""
-        if path in tracked and raw:
-            g = group_for(raw)
-            label = "trufflehog:%s%s" % (f.get("DetectorName", "?"), " (verified)" if f.get("Verified") else "")
-            g["detectors"].add(label)
-            g["found"].setdefault((path, fs.get("line", 0)), set()).add(label)
+        src = meta.get("Git") or meta.get("Filesystem") or {}
+        raw = f.get("Raw") or ""
+        if not raw:
+            continue
+        path, line_no = rel(src.get("file", "")), src.get("line") or 0
+        label, verified, first = "trufflehog:" + f.get("DetectorName", "?"), bool(f.get("Verified")), raw.splitlines()[0]
+        if path in tracked:
+            lines = read_text(root, path) or []
+            current = line_no if 0 < line_no <= len(lines) and first in lines[line_no - 1] else next(
+                (i for i, text in enumerate(lines, start=1) if first in text), None)
+            if current:
+                g = group_for(raw)
+                g["detectors"].add(label)
+                g["verified"] |= verified
+                g["found"].setdefault((path, current), set()).add(label)
+        if src.get("commit"):
+            history.append({"commit": src["commit"], "author": no_email(src.get("email", "?")) or "?",
+                            "date": (src.get("timestamp") or "")[:10], "file": path, "line": line_no,
+                            "rule": label, "verified": verified, "_value": raw})
 
-    history_only = {}
     for f in load_json(args.gitleaks_history, []):
         value = f.get("Secret")
-        if not value or value == "REDACTED":
-            continue
-        gid = short_id(value)
-        entry = {"commit": f.get("Commit") or "", "author": no_email(f.get("Author", "?")) or "?",
-                 "date": (f.get("Date") or "")[:10], "file": rel(f.get("File", "")), "line": f.get("StartLine", 0),
-                 "rule": f.get("RuleID", "?"), "_value": value}
-        (groups[gid]["history"] if gid in groups else history_only.setdefault(gid, [])).append(entry)
+        if value and value != "REDACTED":
+            history.append({"commit": f.get("Commit") or "", "author": no_email(f.get("Author", "?")) or "?",
+                            "date": (f.get("Date") or "")[:10], "file": rel(f.get("File", "")),
+                            "line": f.get("StartLine", 0), "rule": f.get("RuleID", "?"), "verified": False,
+                            "_value": value})
+
+    history_only = {}
+    for entry in history:
+        gid = short_id(entry["_value"])
+        if gid in groups:
+            groups[gid]["history"].append(entry)
+            groups[gid]["verified"] |= entry["verified"]
+        else:
+            history_only.setdefault(gid, []).append(entry)
 
     # one secret seen by two scanners as different strings (e.g. a password and the URL around it)
     for a in sorted(list(groups.values()), key=lambda g: len(g["_value"])):
@@ -401,6 +435,7 @@ def analyse(args):
                     and set(a["found"]) & set(b["found"])):
                 a["rules"] |= b["rules"]
                 a["detectors"] |= b["detectors"]
+                a["verified"] |= b["verified"]
                 for k, v in b["found"].items():
                     a["found"].setdefault(k, set()).update(v)
                 a["history"] += b["history"]
@@ -440,6 +475,7 @@ def analyse(args):
                     head[field] |= g[field]
                 head["locations"] += g["locations"]
                 head["history"] += g["history"]
+                head["verified"] |= g["verified"]
                 head["ids"].append(g["id"])
                 continue
             pairs[key] = g
@@ -454,6 +490,7 @@ def analyse(args):
         names = sorted(n for n in g["identifiers"] if n.lower() not in GENERIC_NAMES and (
             re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", n) or any(l["file"].endswith(CODE_EXT) and l["name"] == n for l in g["locations"])))
         names += sorted({os.path.basename(l["file"]) for l in g["locations"] if l["file"].endswith(KEY_EXT)})
+        hard_coded = all(l["file"].endswith(APP_CODE_EXT) for l in g["locations"])
         uses = []
         for l in g["locations"]:
             how = FRAMEWORK_READS.get((l["context"], l["name"]))
@@ -473,7 +510,10 @@ def analyse(args):
                 if path.endswith((".yaml", ".yml")) and re.match(r"\s*- name:", text) and ((path, idx + 1) in own or nxt.startswith("valueFrom:")):
                     continue  # env var declaration; its value or secretKeyRef line is listed instead
                 ctx = describe(root, path, idx, None, [])["context"]
-                uses.append({"file": path, "line": idx, "name": n, "context": ctx, "how": classify_use(path, text, ctx)})
+                how = classify_use(path, text, ctx)
+                if how == "read from the environment" and hard_coded:
+                    continue  # same name, different value: the env var does not hold this hard-coded secret
+                uses.append({"file": path, "line": idx, "name": n, "context": ctx, "how": how})
         g["uses"], g["searched_names"] = uses, names
     merged.sort(key=lambda g: (not g["verdict"]["real"], -len(g["locations"]), g["type"].get("name", ""), g["id"]))
     return merged, history_only, catalog
@@ -520,42 +560,72 @@ def check_cases(root, files, groups, rule_ids):
     return out, unmarked
 
 
+# ---------------------------------------------------------------- tiers
+
+def tier_of(real, rules, verified):
+    gitleaks = any(not r.startswith("trufflehog:") for r in rules)
+    trufflehog = any(r.startswith("trufflehog:") for r in rules)
+    if verified:
+        return "BLOCK"
+    if not real:
+        return "FALSE_POSITIVE"
+    return "WARNING" if gitleaks and trufflehog else "INFO"
+
+
+def rule_order(rules):
+    return sorted(rules, key=lambda r: (r.startswith("trufflehog:"), r))
+
+
 # ---------------------------------------------------------------- output
 
 def build(args, groups, history_only, catalog):
     files = tracked_files(args.root)
-    secrets, n = [], 0
+    secrets = []
     for g in groups:
-        t = g["type"]
-        entry = {"ids": g["ids"], "type": t.get("name", "Unclassified secret"), "verdict": g["verdict"],
-                 "rules": sorted(g["rules"]) + sorted(g["detectors"]),
-                 "uses": g["uses"],
-                 "places": []}
-        if g["verdict"]["real"]:
-            n += 1
-            entry["ref"] = "S%d" % n
+        rules = g["rules"] | g["detectors"] | {h["rule"] for h in g["history"]}
+        entry = {"ids": g["ids"], "type": g["type"].get("name", "Unclassified secret"), "verdict": g["verdict"],
+                 "verified": g["verified"], "tier": tier_of(g["verdict"]["real"], rules, g["verified"]),
+                 "rules": rule_order(rules), "uses": g["uses"], "places": []}
         for l in g["locations"]:
             hist = [h for h in g["history"] if h["file"] == l["file"]] or g["history"]
             first = sorted(hist, key=lambda h: (h["date"], h["commit"]))[0] if hist else None
             place = {k: v for k, v in l.items() if k != "block"}
             place["introduced"] = {k: first[k] for k in ("commit", "author", "date")} if first else None
+            place["current"] = True
             entry["places"].append(place)
         secrets.append(entry)
-    hist = []
     for gid, entries in sorted(history_only.items()):
         e = sorted(entries, key=lambda h: (h["date"], h["commit"]))[0]
-        fp = false_positive(catalog, {"_value": e["_value"], "rules": {e["rule"]}})
-        hist.append({"id": gid, "rule": e["rule"], "file": e["file"], "line": e["line"], "commit": e["commit"],
-                     "author": e["author"], "date": e["date"], "false_positive": fp and fp["reason"]})
+        rules = {x["rule"] for x in entries}
+        verified = any(x["verified"] for x in entries)
+        probe = {"_value": e["_value"], "rules": rules, "identifiers": set(), "locations": []}
+        fp = false_positive(catalog, probe)
+        verdict = {"real": fp is None, "rule": fp and fp["id"], "reason": fp and fp["reason"]}
+        secrets.append({"ids": [gid], "type": match_type(catalog, probe).get("name", "Unclassified secret"),
+                        "verdict": verdict, "verified": verified, "tier": tier_of(verdict["real"], rules, verified),
+                        "rules": rule_order(rules), "uses": [],
+                        "places": [{"file": e["file"], "line": e["line"], "rules": rule_order(rules), "name": None,
+                                    "context": "removed from the code, still in git history", "stored_in": "git history",
+                                    "introduced": {k: e[k] for k in ("commit", "author", "date")}, "current": False}]})
+    order = {t: i for i, t in enumerate(TIERS + ("FALSE_POSITIVE",))}
+    secrets.sort(key=lambda s: (order[s["tier"]], not s["places"][0]["current"], s["type"], s["ids"][0]))
+    n = 0
+    for s in secrets:
+        if s["tier"] != "FALSE_POSITIVE":
+            n += 1
+            s["ref"] = "S%d" % n
     rule_ids = gitleaks_rule_ids(args.root, args.config)
     cases, unmarked = check_cases(args.root, files, groups, rule_ids)
+    counts = {t: sum(1 for s in secrets if s["tier"] == t) for t in order}
     commits = git(args.root, "rev-list", "--count", "HEAD").strip() or "?"
     return {"scope": {"ref": args.ref, "sha": args.sha, "commits": commits, "rules": rule_ids},
-            "secrets": secrets, "history_only": hist, "test_cases": cases,
-            "unmarked_findings": [{"file": f, "line": l} for f, l in unmarked]}
+            "gate": "FAILED" if counts["BLOCK"] else "PASSED", "counts": counts, "secrets": secrets,
+            "test_cases": cases, "unmarked_findings": [{"file": f, "line": l} for f, l in unmarked]}
 
 
-def link(args, path, line_no):
+def link(args, path, line_no, md=True):
+    if not md:
+        return "%s:%d" % (path, line_no)
     text = "`%s:%d`" % (path, line_no)
     if args.repo_url and args.sha:
         return "[%s](%s/blob/%s/%s#L%d)" % (text, args.repo_url, args.sha, path, line_no)
@@ -568,73 +638,111 @@ def commit_link(args, sha):
     return "[`%s`](%s/commit/%s)" % (sha[:7], args.repo_url, sha) if args.repo_url else "`%s`" % sha[:7]
 
 
-def used_by(args, s, place):
+def used_by(args, s, place, md=True):
+    if not place["current"]:
+        return place["context"]
     if place["file"].endswith(CODE_EXT + KEY_EXT):
         if not s["uses"]:
             return "nothing in the repo reads it"
-        shown = ["%s in %s (%s)" % (u["how"], link(args, u["file"], u["line"]), u["context"]) for u in s["uses"][:2]]
+        shown = ["%s in %s (%s)" % (u["how"], link(args, u["file"], u["line"], md), u["context"]) for u in s["uses"][:2]]
         return "; ".join(shown) + (" +%d more" % (len(s["uses"]) - 2) if len(s["uses"]) > 2 else "")
     return place["context"]
 
 
-def markdown(args, report):
-    real = [s for s in report["secrets"] if s["verdict"]["real"]]
-    places = sum(len(s["places"]) for s in real)
-    verified = sum(1 for s in report["secrets"] for r in s["rules"] if r.endswith("(verified)"))
-    sc = report["scope"]
-    out = ["## Secrets Gate report", "",
-           "Full scan of `%s` at `%s`: the current files and all %s commits of history. Fixed rules, no AI "
-           "(`.gitleaks.toml`, `.github/secret-catalog.json`). Secret values and email addresses are never shown." % (
-               sc["ref"] or "HEAD", (sc["sha"] or "")[:7] or "HEAD", sc["commits"]), "",
-           "Gitleaks rules (%d): %s" % (len(sc["rules"]), ", ".join("`%s`" % r for r in sc["rules"])), "",
-           "**%d real secrets in %d places** · %d only in git history · TruffleHog verified: %d" % (
-               len(real), places, len(report["history_only"]), verified), "",
-           "| Secret | Rule ID | Location | Commit | Author | Date | Used by |",
-           "|---|---|---|---|---|---|---|"]
-    for s in real:
+def place_rules(s, place):
+    return [r for r in place["rules"] if r != "same value"] or s["rules"][:1] or ["unknown"]
+
+
+def summary(args, report):
+    """Markdown for the run's Summary page: only BLOCK and WARNING."""
+    sc, c = report["scope"], report["counts"]
+    out = ["## Secrets Gate: %s" % report["gate"], "",
+           "Full scan of `%s` at `%s`: the current files and all %s commits of history, Gitleaks (%d rules) and "
+           "TruffleHog with live verification. The gate fails on BLOCK." % (
+               sc["ref"] or "HEAD", (sc["sha"] or "")[:7] or "HEAD", sc["commits"], len(sc["rules"])), "",
+           "**BLOCK %d · WARNING %d** · INFO %d and %d false positives are listed only in the report "
+           "(artifact `secrets-reports`, file `secrets-gate.sarif`)." % (
+               c["BLOCK"], c["WARNING"], c["INFO"], c["FALSE_POSITIVE"]), ""]
+    for tier in ("BLOCK", "WARNING"):
+        rows = [s for s in report["secrets"] if s["tier"] == tier]
+        out += ["### %s: %s (%d)" % (tier, TIER_TEXT[tier], len(rows)), ""]
+        if not rows:
+            out += ["None.", ""]
+            continue
+        out += ["| Secret | Rule ID | Location | Commit | Author | Date | Used by |", "|---|---|---|---|---|---|---|"]
+        for s in rows:
+            for p in s["places"]:
+                intro = p["introduced"] or {}
+                location = link(args, p["file"], p["line"]) if p["current"] else "`%s:%s` (at %s)" % (
+                    p["file"], p["line"], (intro.get("commit") or "?")[:7])
+                out.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
+                    s["ref"], cell(s["type"]), cell(", ".join(place_rules(s, p))), location,
+                    commit_link(args, intro.get("commit")), cell(intro.get("author", "—")),
+                    intro.get("date", "—"), cell(used_by(args, s, p))))
+        out.append("")
+    return "\n".join(out)
+
+
+def sarif(args, report):
+    """The full report as SARIF 2.1.0: one result per finding and place, level by tier."""
+    rule_ids = sorted({r for s in report["secrets"] for p in s["places"] for r in place_rules(s, p)},
+                      key=lambda r: (r.startswith("trufflehog:"), r))
+    rules = [{"id": r, "name": r,
+              "shortDescription": {"text": ("TruffleHog detector " + r.split(":", 1)[1]) if r.startswith("trufflehog:")
+                                   else "Gitleaks rule " + r}} for r in rule_ids]
+    results = []
+    for s in report["secrets"]:
         for p in s["places"]:
             intro = p["introduced"] or {}
-            out.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
-                s["ref"], cell(s["type"]), cell(", ".join(p["rules"])), link(args, p["file"], p["line"]),
-                commit_link(args, intro.get("commit")), cell(intro.get("author", "—")), intro.get("date", "—"),
-                cell(used_by(args, s, p))))
-    out.append("")
-
-    if report["history_only"]:
-        out += ["### Only in git history (removed from the code, still exposed)", "",
-                "| Rule ID | Location (at that commit) | Commit | Author | Date | Verdict |", "|---|---|---|---|---|---|"]
-        for h in report["history_only"]:
-            out.append("| %s | `%s:%s` | %s | %s | %s | %s |" % (
-                cell(h["rule"]), cell(h["file"]), h["line"], commit_link(args, h["commit"]), cell(h["author"]), h["date"],
-                cell("false positive: " + h["false_positive"] if h["false_positive"] else "real: rotate it")))
-        out.append("")
+            ids = place_rules(s, p)
+            added = "added in %s by %s on %s" % ((intro.get("commit") or "?")[:7], intro.get("author", "?"),
+                                                 intro.get("date", "?")) if intro else "commit unknown"
+            label = s.get("ref") or "False positive"
+            text = "%s %s · %s (%s) · %s · %s · used by: %s" % (
+                label, s["type"], s["tier"], s["verdict"]["reason"] if s["tier"] == "FALSE_POSITIVE" else TIER_TEXT[s["tier"]],
+                ", ".join(ids), added, used_by(args, s, p, md=False))
+            result = {
+                "ruleId": ids[0], "ruleIndex": rule_ids.index(ids[0]), "level": SARIF_LEVEL[s["tier"]],
+                "message": {"text": text},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": p["file"]},
+                                                    "region": {"startLine": max(1, int(p["line"] or 1))}}}],
+                "partialFingerprints": {"secretSha256Prefix/v1": s["ids"][0]},
+                "properties": {"tier": s["tier"], "secret": s.get("ref"), "secretType": s["type"],
+                               "verified": s["verified"], "ruleIds": ids, "foundBy": s["rules"],
+                               "commit": intro.get("commit"), "author": intro.get("author"), "date": intro.get("date"),
+                               "usedBy": used_by(args, s, p, md=False), "storedIn": p.get("stored_in"),
+                               "inCurrentFiles": p["current"]},
+            }
+            if s["tier"] == "FALSE_POSITIVE":
+                result["suppressions"] = [{"kind": "external", "status": "accepted",
+                                           "justification": s["verdict"]["reason"]}]
+            results.append(result)
     cases = report["test_cases"]
-    if cases:
-        bad = [c for c in cases if not c["ok"]]
-        out += ["### Test cases: %d/%d as expected%s" % (len(cases) - len(bad), len(cases), "" if not bad else " \u00b7 %d wrong" % len(bad)), "",
-                "| Gitleaks rule | True positives caught | False positives kept out |", "|---|---|---|"]
-        for rule in report["scope"]["rules"]:
-            row = []
-            for kind in ("TP", "FP"):
-                mine = [c for c in cases if c["expected"] == kind and c["rule"] == rule]
-                good = sum(1 for c in mine if c["ok"])
-                row.append("%d/%d %s" % (good, len(mine), "\u2705" if good == len(mine) else "\u274c") if mine else "no case")
-            out.append("| `%s` | %s | %s |" % (rule, row[0], row[1]))
-        gaps = [c for c in cases if c["expected"] == "GAP"]
-        if gaps:
-            caught = sum(1 for c in gaps if not c["ok"])
-            out.append("| none of these rules (known gaps) | %d real secrets no rule catches%s | |" % (
-                len(gaps), "" if not caught else ", %d now caught \u274c" % caught))
-        out += ["", "<details><summary>Show the %d marked cases%s</summary>" % (
-                    len(cases), "" if not report["unmarked_findings"] else " \u00b7 %d findings without a marker" % len(report["unmarked_findings"])), "",
-                "| Case | Expected | Report says | Result |", "|---|---|---|---|"]
-        for c in sorted(cases, key=lambda c: (c["ok"], c["file"], c["line"])):
-            out.append("| %s | %s | %s | %s |" % (link(args, c["file"], c["line"]), c["expected"] + (" " + c["rule"] if c["rule"] else ""),
-                                                   cell(c["report"]), "\u2705" if c["ok"] else "\u274c"))
-        for u in report["unmarked_findings"]:
-            out.append("| %s | \u2014 | reported, no marker | \u26a0\ufe0f |" % link(args, u["file"], u["line"]))
-        out += ["", "</details>", ""]
-    return "\n".join(out)
+    per_rule = []
+    for rule in report["scope"]["rules"]:
+        row = {"rule": rule}
+        for kind in ("TP", "FP"):
+            mine = [c for c in cases if c["expected"] == kind and c["rule"] == rule]
+            row[kind] = "%d/%d" % (sum(1 for c in mine if c["ok"]), len(mine))
+        per_rule.append(row)
+    gaps = [c for c in cases if c["expected"] == "GAP"]
+    driver = {"name": "Secrets Gate", "semanticVersion": "2.0.0", "rules": rules}
+    run = {"tool": {"driver": driver}, "results": results,
+           "properties": {"gate": report["gate"], "counts": report["counts"], "scope": report["scope"],
+                          "tiers": {t: TIER_TEXT[t] for t in TIERS},
+                          "testCases": {"asExpected": sum(1 for c in cases if c["ok"]), "total": len(cases),
+                                        "perRule": per_rule,
+                                        "knownGaps": {"total": len(gaps), "nowCaught": sum(1 for c in gaps if not c["ok"])},
+                                        "cases": cases, "unmarkedFindings": report["unmarked_findings"]}}}
+    if args.repo_url:
+        driver["informationUri"] = "%s/blob/%s/.github/scripts/secret_context.py" % (args.repo_url, args.sha or "HEAD")
+        provenance = {"repositoryUri": args.repo_url}
+        if args.sha:
+            provenance["revisionId"] = args.sha
+        if args.ref:
+            provenance["branch"] = args.ref
+        run["versionControlProvenance"] = [provenance]
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [run]}
 
 
 def scrub(obj):
@@ -646,36 +754,50 @@ def scrub(obj):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Secrets Gate report")
+    p = argparse.ArgumentParser(description="Secrets Gate")
     p.add_argument("--root", default=".")
     p.add_argument("--gitleaks", required=True, help="Gitleaks JSON report of the working tree (unredacted)")
-    p.add_argument("--gitleaks-history", help="Gitleaks JSON report of git history (unredacted)")
-    p.add_argument("--trufflehog", help="TruffleHog JSON lines")
+    p.add_argument("--gitleaks-history", required=True, help="Gitleaks JSON report of git history (unredacted)")
+    p.add_argument("--trufflehog", required=True, help="TruffleHog JSON lines from a git scan with verification")
     p.add_argument("--catalog", default=".github/secret-catalog.json")
     p.add_argument("--config", default=".gitleaks.toml", help="Gitleaks config (relative to --root), for the rule list")
     p.add_argument("--repo-url", default="", help="e.g. https://github.com/owner/repo, for links")
     p.add_argument("--sha", default="", help="commit being scanned, for links")
     p.add_argument("--ref", default="", help="branch being scanned")
-    p.add_argument("--md", help="write Markdown here (default: stdout)")
-    p.add_argument("--json", dest="json_out", help="write JSON here")
+    p.add_argument("--sarif", required=True, help="write the full report (SARIF 2.1.0) here")
+    p.add_argument("--summary", help="append the BLOCK and WARNING summary (Markdown) to this file")
+    p.add_argument("--fail-on-block", action="store_true", help="exit 1 when any finding is BLOCK")
     args = p.parse_args()
+    for path in (args.gitleaks, args.gitleaks_history, args.trufflehog, args.catalog):
+        if not os.path.isfile(path):
+            sys.exit("missing input %s: failing closed" % path)
 
     groups, history_only, catalog = analyse(args)
     report = scrub(build(args, groups, history_only, catalog))
-    md = markdown(args, report)
+    md = summary(args, report)
+    data = json.dumps(sarif(args, report), indent=2)
     values = [g["_value"] for g in groups] + [h["_value"] for hs in history_only.values() for h in hs]
-    data = json.dumps(report, indent=2)
     for text in (md, data):
         if any(v and v in text for v in values) or EMAIL_RE.search(text):
             sys.exit("refusing to write: a secret value or an email address reached the output")
-    if args.md:
-        with open(args.md, "w", encoding="utf-8") as fh:
-            fh.write(md)
+    with open(args.sarif, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(md + "\n")
     else:
-        sys.stdout.write(md)
-    if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as fh:
-            fh.write(data)
+        sys.stdout.write(md + "\n")
+
+    c, cases = report["counts"], report["test_cases"]
+    print("Secrets Gate %s: BLOCK %d, WARNING %d, INFO %d, false positives %d" % (
+        report["gate"], c["BLOCK"], c["WARNING"], c["INFO"], c["FALSE_POSITIVE"]))
+    print("Test cases: %d/%d as expected" % (sum(1 for x in cases if x["ok"]), len(cases)))
+    for x in cases:
+        if not x["ok"]:
+            print("  not as expected: %s:%d expected %s %s, report says %s" % (
+                x["file"], x["line"], x["expected"], x["rule"] or "", x["report"]))
+    if args.fail_on_block and c["BLOCK"]:
+        sys.exit("Secrets gate failed: %d secret(s) live-verified by TruffleHog (BLOCK)" % c["BLOCK"])
 
 
 if __name__ == "__main__":

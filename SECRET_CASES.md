@@ -9,7 +9,8 @@ with a marker comment; a comment-only marker line applies to the next line. All 
   false positive.
 - `expect: GAP`: a real secret that none of the 7 rules catches. Kept so the report shows what the rule set misses.
 
-The Secrets Gate report checks every case and shows a per-rule table on the run's Summary page.
+The Secrets Gate checks every case on each run; the per-rule result is in the run properties (`testCases`) of
+`secrets-gate.sarif` in the `secrets-reports` artifact.
 
 ## `generic-api-key`
 

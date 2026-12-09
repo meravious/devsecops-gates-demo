@@ -26,15 +26,15 @@ Every file has planted flaws, so every gate should fail and every tool should le
 
 | Gate | Tools | Fails when |
 |---|---|---|
-| Secrets | TruffleHog (`--only-verified`), Gitleaks (7 rules, `.gitleaks.toml`) | A verified secret (TruffleHog) or any leak (Gitleaks) |
+| Secrets | TruffleHog (live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
 | SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
 | Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
 | IaC | Checkov | Any failed check |
 | Summary | | Any gate failed, was cancelled or skipped |
 
-What to expect on the first run: Secrets fails on Gitleaks; TruffleHog's gated step passes, because fake
-secrets can never verify. Its report-only step lists them anyway. The other four gates fail.
+What to expect on the first run: Secrets passes with WARNING findings, because fake secrets can never
+verify, so nothing reaches BLOCK. The other four gates fail.
 
 ## Before the first run
 
@@ -53,31 +53,44 @@ secrets can never verify. Its report-only step lists them anyway. The other four
 
 Open the workflow run in the Actions tab.
 
-- **Summary page:** one table of gate results, plus one section per tool listing each finding.
+- **Summary page:** one table of gate results, plus one section per tool listing each finding (for secrets,
+  only BLOCK and WARNING).
 - **Artifacts** (bottom of the summary page): `secrets-reports`, `sast-reports`, `sca-reports`,
   `container-reports`, `iac-reports` with the raw JSON / SARIF / text from each tool.
 - **Job logs:** the evaluate steps print why each gate failed.
 
-## Secrets Gate report
+## Secrets Gate
 
 Gitleaks and TruffleHog scan the **whole codebase**: every commit of history plus the current files, not only the
-commits of the push or pull request. The Secrets Gate then writes a report to the run's Summary page (and
-`secret-context.md` / `secret-context.json` in `secrets-reports`):
+commits of the push or pull request. TruffleHog keeps live verification on: it checks each candidate against the
+provider's API. The Secrets Gate merges both scanners' findings by value and sorts each one:
 
-- **Findings table** (the Gitleaks table, without email): secret, rule, location, commit, author, date, plus
-  *used by* (what in the product reads it). Flagged values that are not secrets are left out.
-- **Only in git history:** secrets removed from the code but still exposed.
-- **Test cases:** per Gitleaks rule, how many true positives it caught and false positives it kept out, plus the
-  real secrets none of the 7 rules catches (see `SECRET_CASES.md`).
+| Tier | When | Where it shows | Gate |
+|---|---|---|---|
+| BLOCK | TruffleHog live-verified it, with or without Gitleaks | Summary page and report | fails |
+| WARNING | Gitleaks and TruffleHog both found it, not verified | Summary page and report | passes |
+| INFO | One scanner only: Gitleaks alone, or TruffleHog alone without verification | report only | passes |
+| False positive | Matches a rule in `.github/secret-catalog.json` (never when verified) | report only, suppressed | passes |
+
+Every row has the same columns for both scanners: secret, rule ID, location, commit, author, date, and *used by*
+(what in the product reads it). Secrets removed from the code but still in git history are included, with the
+location at that commit.
+
+The report is `secrets-gate.sarif` (SARIF 2.1.0) in the `secrets-reports` artifact: one result per finding and
+place, level `error` / `warning` / `note` for BLOCK / WARNING / INFO, false positives as suppressed results, and
+the columns above in each result's message and properties. Its run properties also hold the test-case check:
+per Gitleaks rule, how many true positives it caught and false positives it kept out, plus the real secrets none
+of the 7 rules catches (see `SECRET_CASES.md`). `gitleaks.sarif` (redacted) is Gitleaks' own output.
 
 Fixed rules only, no AI: `.gitleaks.toml` (only 7 Gitleaks rules: `generic-api-key`, `jwt`, `private-key`,
 `aws-access-token`, `azure-ad-client-secret`, `github-pat`, `npm-access-token`, copied from the v8.30.1 defaults), `.github/secret-catalog.json` (false-positive rules, secret types) and `.github/scripts/secret_context.py` (Python standard library). Secret values and email
-addresses never reach the report; the script refuses to write output that contains either. The gate rule is
-unchanged: any Gitleaks finding fails it, false positives included.
+addresses never reach the report or the summary; the script refuses to write output that contains either. The
+unredacted scanner output stays on the runner and is deleted at the end of the job.
 
 ## Changes from the OWASP example
 
-Gate rules are unchanged. The changes only make every tool run and report:
+Gate rules are unchanged except Secrets, which fails only on BLOCK (a live-verified secret) instead of on
+any Gitleaks finding. The other changes only make every tool run and report:
 
 - `runs-on` reads the `RUNNER` variable.
 - Within a gate, later tools run even when an earlier one fails. The job still fails.
@@ -86,7 +99,7 @@ Gate rules are unchanged. The changes only make every tool run and report:
   and uses the `security-extended` query suite.
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
 - TruffleHog and Gitleaks run as containers over all history and the current files (the actions only scan the
-  commits of the push), and TruffleHog runs a second time, report only, without `--only-verified`.
+  commits of the push). TruffleHog reports verified and unverified results, so the Secrets Gate can tier them.
 - `workflow_dispatch` lets you start a run by hand.
 
 Actions are pinned to tags, as on the OWASP page. Pin them to full commit SHAs before using this
