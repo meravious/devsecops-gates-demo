@@ -1,0 +1,69 @@
+# IaC Gate
+# One of six gate workflows (secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate), based on
+# the OWASP DevSecOps Guideline, Build > Security Gates > GitHub Actions:
+# https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions
+# Each gate is its own workflow: its run is the gate result, and its Summary page shows only this gate.
+#
+# Changes from the page's example, all so that every tool runs and leaves a report you can read:
+#   - runs-on reads the repo variable RUNNER (default ubuntu-latest). Managed (EMU) personal repos
+#     cannot use GitHub-hosted runners; set RUNNER to your self-hosted runner label.
+#   - Checkov runs with soft_fail so it always writes its report; the next step fails the gate.
+#   - Every report is uploaded as an artifact and summed up on the run's Summary page.
+# The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
+# as on the page, for readability.
+
+name: IaC Gate
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iac-gate:
+    name: IaC Gate
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Checkov IaC Scan
+        uses: bridgecrewio/checkov-action@v12.3128.0
+        with:
+          directory: .
+          framework: terraform,kubernetes,dockerfile
+          output_format: json
+          output_file_path: checkov-results
+          soft_fail: true
+
+      - name: Evaluate IaC Gate
+        if: ${{ !cancelled() }}
+        run: |
+          REPORT=checkov-results/results_json.json
+          if [ ! -f "$REPORT" ] || ! jq empty "$REPORT" 2>/dev/null; then
+            echo "$REPORT is missing or malformed: failing closed"
+            exit 1
+          fi
+          FAILED=$(jq '[ (if type == "array" then .[] else . end) | .summary.failed // 0 ] | add // 0' "$REPORT")
+          {
+            echo "### Checkov: $FAILED failed checks (gate fails on any)"
+            echo '```'
+            jq -r '(if type == "array" then .[] else . end) | .results.failed_checks[]? | "\(.check_id)  \(.file_path):\(.file_line_range[0])  \(.check_name)"' "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FAILED" -gt 0 ]; then
+            echo "IaC gate failed: $FAILED failed checks"
+            exit 1
+          fi
+
+      - name: Upload IaC reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: iac-reports
+          path: checkov-results/
+          if-no-files-found: warn

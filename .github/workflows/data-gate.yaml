@@ -1,0 +1,64 @@
+# Data Gate
+# One of six gate workflows (secrets-gate, data-gate, sast-gate, sca-gate, container-gate, iac-gate), based on
+# the OWASP DevSecOps Guideline, Build > Security Gates > GitHub Actions:
+# https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions
+# Each gate is its own workflow: its run is the gate result, and its Summary page shows only this gate.
+#
+# This gate is not on the page. It looks for personal and regulated data in the current files with
+# Microsoft Presidio (.github/scripts/data_gate.py, rules in .github/data-gate.json, fixed rules, no AI):
+# WARNING (the data type's check passed: checksum, valid range, or a matching word on the line),
+# INFO (weaker match). No BLOCK: personal data cannot be live-verified. It reports and passes; the
+# report is data-gate.sarif in the data-reports artifact, with the test cases in DATA_CASES.md.
+#   - runs-on reads the repo variable RUNNER (default ubuntu-latest). Managed (EMU) personal repos
+#     cannot use GitHub-hosted runners; set RUNNER to your self-hosted runner label.
+# Actions are pinned to tags, as on the page, for readability. Pin them to full commit SHAs in production.
+
+name: Data Gate
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  data-gate:
+    name: Data Gate
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # git blame gives each finding's commit, author name and date
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Presidio with pinned versions. The small English spaCy model supplies the words around a match
+      # (context); PERSON and LOCATION are not scanned.
+      - name: Install Presidio
+        run: |
+          python3 -m pip install --quiet presidio-analyzer==2.2.366 spacy==3.8.18 phonenumbers==9.0.45 \
+            https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+
+      # Data Gate: every line of the current files, only the data types in .github/data-gate.json:
+      #   WARNING  the type's check passed (score at or above its threshold)  -> Summary page
+      #   INFO     weaker match                                                -> report only
+      # Matched values are never written. Add --fail-on-warning to make WARNING fail the gate.
+      - name: Data Gate (report only)
+        run: |
+          python3 .github/scripts/data_gate.py --root . --config .github/data-gate.json \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ref "$GITHUB_REF_NAME" \
+            --sarif data-gate.sarif --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload data reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-reports
+          path: data-gate.sarif
+          if-no-files-found: warn

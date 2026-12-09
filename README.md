@@ -2,8 +2,9 @@
 
 **Deliberately vulnerable. Keep this repository private. Never run, install or deploy anything in it.**
 
-This repository tests the GitHub Actions security-gates workflow from the
-[OWASP DevSecOps Guideline, Security Gates](https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions).
+This repository tests the GitHub Actions security gates from the
+[OWASP DevSecOps Guideline, Security Gates](https://owasp.github.io/DevSecOpsGuideline/2-Process/2-3-Build/2-3-5-Security-Gates/#github-actions),
+one workflow file per gate in `.github/workflows/`.
 Every file has planted flaws, so every gate should fail and every tool should leave a report.
 
 ## Files and the tools that should flag them
@@ -25,15 +26,18 @@ Every file has planted flaws, so every gate should fail and every tool should le
 
 ## Gates and pass rules (from the OWASP page)
 
-| Gate | Tools | Fails when |
-|---|---|---|
-| Secrets | TruffleHog (6 detectors, live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
-| Data (not on the OWASP page) | Presidio (5 data types, `.github/data-gate.json`), Data Gate | Never: report only (`--fail-on-warning` makes WARNING fail it) |
-| SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
-| SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
-| Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
-| IaC | Checkov | Any failed check |
-| Summary | | Any gate failed, was cancelled or skipped |
+| Gate | Workflow file | Tools | Fails when |
+|---|---|---|---|
+| Secrets | `secrets-gate.yaml` | TruffleHog (6 detectors, live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
+| Data (not on the OWASP page) | `data-gate.yaml` | Presidio (5 data types, `.github/data-gate.json`), Data Gate | Never: report only (`--fail-on-warning` makes WARNING fail it) |
+| SAST | `sast-gate.yaml` | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
+| SCA | `sca-gate.yaml` | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
+| Container | `container-gate.yaml` | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
+| IaC | `iac-gate.yaml` | Checkov | Any failed check |
+
+Each file holds one job, runs on every push to `main` or `develop`, every pull request to `main`, and by hand
+(`workflow_dispatch`). Its run is the gate result; there is no summary job across gates. To require all gates
+before merging, make each gate's job a required status check.
 
 What to expect on the first run: Secrets passes with WARNING findings, because fake secrets can never
 verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed data). The other four gates fail.
@@ -44,7 +48,7 @@ verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed da
    so jobs on `ubuntu-latest` will wait forever. Register a self-hosted Linux runner on this repo and set the
    repository variable `RUNNER` to its label (for example `self-hosted`). The runner needs Docker, `jq`,
    `python3` and internet access to GitHub (including the spaCy model release), Docker Hub, PyPI, semgrep.dev and the Trivy database.
-   Treat it as a throwaway: this workflow builds and scans deliberately vulnerable code.
+   Treat it as a throwaway: these workflows build and scan deliberately vulnerable code.
 2. **CodeQL upload.** Private repositories need GitHub Code Security to upload results. Without it the
    workflow keeps the SARIF file as an artifact. If the repo has it, set the variable `CODEQL_UPLOAD` to `always`.
 3. **Push protection** may block the push because of the fake AWS key pair. They are fake; choose
@@ -53,12 +57,13 @@ verify, so nothing reaches BLOCK. Data passes with WARNING findings (the seed da
 
 ## Reading the reports
 
-Open the workflow run in the Actions tab.
+In the Actions tab each gate is its own workflow (Secrets Gate, Data Gate, SAST Gate, SCA Gate, Container Gate,
+IaC Gate). Open a gate's run:
 
-- **Summary page:** one table of gate results, plus one section per tool listing each finding (for secrets,
-  only BLOCK and WARNING).
-- **Artifacts** (bottom of the summary page): `secrets-reports`, `data-reports`, `sast-reports`, `sca-reports`,
-  `container-reports`, `iac-reports` with the raw JSON / SARIF / text from each tool.
+- **Summary page:** one section per tool listing each finding (for secrets, only BLOCK and WARNING; for data,
+  only WARNING).
+- **Artifacts** (bottom of the summary page): that gate's reports, with the raw JSON / SARIF / text from each
+  tool: `secrets-reports`, `data-reports`, `sast-reports`, `sca-reports`, `container-reports` or `iac-reports`.
 - **Job logs:** the evaluate steps print why each gate failed.
 
 ## Secrets Gate
@@ -146,6 +151,7 @@ pinned versions (presidio-analyzer 2.2.366, spaCy 3.8.18 with `en_core_web_sm` 3
 Gate rules are unchanged except Secrets, which fails only on BLOCK (a live-verified secret) instead of on
 any Gitleaks finding. The other changes only make every tool run and report:
 
+- One workflow file per gate instead of one file with all gates, and no summary job.
 - `runs-on` reads the `RUNNER` variable.
 - Within a gate, later tools run even when an earlier one fails. The job still fails.
 - Each gate uploads its reports and writes a summary.
@@ -154,8 +160,8 @@ any Gitleaks finding. The other changes only make every tool run and report:
 - `actions/setup-python` fixes the Python version for Semgrep and the licence check.
 - TruffleHog and Gitleaks run as containers over all history and the current files (the actions only scan the
   commits of the push). TruffleHog reports verified and unverified results, so the Secrets Gate can tier them.
-- The Data Gate is new (see above). The summary job also checks it.
+- The Data Gate is new (see above).
 - `workflow_dispatch` lets you start a run by hand.
 
-Actions are pinned to tags, as on the OWASP page. Pin them to full commit SHAs before using this
-workflow anywhere real.
+Actions are pinned to tags, as on the OWASP page. Pin them to full commit SHAs before using these
+workflows anywhere real.
