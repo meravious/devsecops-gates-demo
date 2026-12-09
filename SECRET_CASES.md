@@ -96,5 +96,5 @@ The Secrets Gate checks every case on each run; the per-rule result is in the ru
 | GAP | `infra/terraform/main.tf:63` | special characters |
 | GAP | `infra/terraform/main.tf:90` | special characters |
 | GAP | `k8s/deployment.yaml:27` | special characters |
-| GAP | `k8s/secret.yaml:12` | connection string: TruffleHog finds it, no Gitleaks rule of the 7 |
-| GAP | `web/notify.js:7` | Slack webhook: TruffleHog finds it, no Gitleaks rule of the 7 |
+| GAP | `k8s/secret.yaml:12` | Postgres connection string: no Gitleaks rule of the 7, and TruffleHog's `Postgres` detector is not in its list |
+| GAP | `web/notify.js:7` | Slack webhook: no Gitleaks rule of the 7, and TruffleHog's `SlackWebhook` detector is not in its list |

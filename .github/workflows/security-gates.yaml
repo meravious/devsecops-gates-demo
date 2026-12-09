@@ -13,7 +13,8 @@
 #   - setup-python pins the Python used by Semgrep and the license check.
 #   - TruffleHog and Gitleaks run as containers over the whole codebase (all history plus the current
 #     files) instead of the actions, which only scan the commits of the push or pull request.
-#     TruffleHog keeps live verification on and reports verified and unverified results.
+#     TruffleHog keeps live verification on and reports verified and unverified results. It runs only the
+#     6 detectors that match the Gitleaks rules (AWS, Azure, Github, NpmToken, JWT, PrivateKey).
 #   - Gitleaks runs only the 7 rules in .gitleaks.toml (generic-api-key, jwt, private-key, aws-access-token,
 #     azure-ad-client-secret, github-pat, npm-access-token).
 #   - The Secrets Gate (.github/scripts/secret_context.py, rules in .gitleaks.toml and
@@ -51,12 +52,17 @@ jobs:
       # stays in RUNNER_TEMP, is never uploaded and is deleted at the end of the job.
       # Live verification: TruffleHog checks each candidate against the provider's API (never pass
       # --no-verification). The results keep verified, unknown (verification error) and unverified.
+      # Detectors: only the 6 that match the Gitleaks rules (TruffleHog has none for generic-api-key):
+      #   AWS (aws-access-token), Azure (azure-ad-client-secret), Github (github-pat),
+      #   NpmToken (npm-access-token), JWT (jwt), PrivateKey (private-key)
       - name: TruffleHog Scan (full history, live verification)
+        env:
+          TRUFFLEHOG_DETECTORS: AWS,Azure,Github,NpmToken,JWT,PrivateKey
         run: |
           set +e
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo:ro" \
             trufflesecurity/trufflehog:3.97.9 git file:///repo --json --no-update \
-            --results=verified,unknown,unverified \
+            --results=verified,unknown,unverified --include-detectors="$TRUFFLEHOG_DETECTORS" \
             > "$RUNNER_TEMP/trufflehog.json" 2> "$RUNNER_TEMP/trufflehog.log"
           rc=$?
           set -e

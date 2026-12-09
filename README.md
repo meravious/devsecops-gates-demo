@@ -26,7 +26,7 @@ Every file has planted flaws, so every gate should fail and every tool should le
 
 | Gate | Tools | Fails when |
 |---|---|---|
-| Secrets | TruffleHog (live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
+| Secrets | TruffleHog (6 detectors, live verification), Gitleaks (7 rules, `.gitleaks.toml`), Secrets Gate | Any BLOCK finding: a secret TruffleHog live-verifies (changed from the OWASP rule, see below) |
 | SAST | CodeQL, Semgrep | Any Semgrep finding at ERROR severity. CodeQL only reports |
 | SCA | Trivy fs, pip-licenses | Any CRITICAL or HIGH CVE, or any GPL / AGPL licence (LGPL allowed) |
 | Container | Trivy image, Hadolint | Any CRITICAL or HIGH CVE in the image, or a Hadolint error |
@@ -63,7 +63,22 @@ Open the workflow run in the Actions tab.
 
 Gitleaks and TruffleHog scan the **whole codebase**: every commit of history plus the current files, not only the
 commits of the push or pull request. TruffleHog keeps live verification on: it checks each candidate against the
-provider's API. The Secrets Gate merges both scanners' findings by value and gives each row (one file and line)
+provider's API.
+
+Both scanners run a fixed list. TruffleHog runs only the detectors that match a Gitleaks rule
+(`--include-detectors` in the workflow); it has no detector for `generic-api-key`:
+
+| Gitleaks rule | TruffleHog detector |
+|---|---|
+| `aws-access-token` | `AWS` |
+| `azure-ad-client-secret` | `Azure` |
+| `github-pat` | `Github` |
+| `npm-access-token` | `NpmToken` |
+| `jwt` | `JWT` |
+| `private-key` | `PrivateKey` |
+| `generic-api-key` | none |
+
+The Secrets Gate merges both scanners' findings by value and gives each row (one file and line)
 a tier from what the scanners flagged at that row. A secret in two places, such as an AWS key ID on one line and
 its secret on the next, can have rows in different tiers:
 
