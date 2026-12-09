@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Secrets Gate: merges Gitleaks and TruffleHog findings, sorts them into tiers and writes the report.
 
-Every finding gets one row (secret, rule ID, location, commit, author, date, used by) and a tier:
+Every finding gets one row per place (secret, rule ID, location, commit, author, date, used by) and a tier from
+what the scanners flagged at that file and line:
   BLOCK    TruffleHog live-verified the secret (with or without Gitleaks): the gate fails
   WARNING  Gitleaks and TruffleHog both found it, TruffleHog could not verify it
   INFO     only one scanner found it (Gitleaks alone, or TruffleHog alone without verification)
@@ -504,7 +505,8 @@ def check_cases(root, files, groups, rule_ids):
     reported = {}
     for g in groups:
         for l in g["locations"]:
-            reported[(l["file"], l["line"])] = (g, [r for r in l["rules"] if r in rule_ids])
+            reported[(l["file"], l["line"])] = (g, [r for r in l["rules"] if r in rule_ids],
+                                                row_tier(group_rules(g), l["rules"], g["verified"]))
     cases = []
     for path in files:
         if path.endswith(".md") or path in SKIP_FILES:
@@ -516,8 +518,7 @@ def check_cases(root, files, groups, rule_ids):
                 cases.append((path, target, m.group(1), m.group(2)))
     out = []
     for path, line_no, expected, rule in cases:
-        g, flagged = reported.get((path, line_no), (None, []))
-        tier = tier_of(group_rules(g), g["verified"]) if g is not None else None
+        g, flagged, tier = reported.get((path, line_no), (None, [], None))
         got = "%s: %s" % (tier, ", ".join(flagged) if flagged else "TruffleHog only") if tier else "not reported"
         if expected == "TP":
             ok = g is not None and (rule in flagged if rule else bool(flagged))
@@ -527,7 +528,7 @@ def check_cases(root, files, groups, rule_ids):
             ok = not flagged
         out.append({"file": path, "line": line_no, "expected": expected, "rule": rule, "report": got, "ok": ok})
     marked = {(c["file"], c["line"]) for c in out}
-    unmarked = sorted(k for k, (g, flagged) in reported.items() if flagged and k not in marked)
+    unmarked = sorted(k for k, (g, flagged, tier) in reported.items() if flagged and k not in marked)
     return out, unmarked
 
 
@@ -545,6 +546,13 @@ def tier_of(rules, verified):
     return "WARNING" if gitleaks and trufflehog else "INFO"
 
 
+def row_tier(secret_rules, place_rules, verified):
+    """Tier of one row: what the scanners flagged at that file and line (a live-verified secret is BLOCK
+    everywhere). A row no scanner flagged, found only because it holds the same value, takes the secret's rules."""
+    flagged = [r for r in place_rules if r != "same value"]
+    return tier_of(flagged or secret_rules, verified)
+
+
 def rule_order(rules):
     return sorted(rules, key=lambda r: (r.startswith("trufflehog:"), r))
 
@@ -557,14 +565,14 @@ def build(args, groups, history_only, catalog):
     for g in groups:
         rules = group_rules(g)
         entry = {"ids": g["ids"], "type": g["type"].get("name", "Unclassified secret"),
-                 "verified": g["verified"], "tier": tier_of(rules, g["verified"]),
-                 "rules": rule_order(rules), "uses": g["uses"], "places": []}
+                 "verified": g["verified"], "rules": rule_order(rules), "uses": g["uses"], "places": []}
         for l in g["locations"]:
             hist = [h for h in g["history"] if h["file"] == l["file"]] or g["history"]
             first = sorted(hist, key=lambda h: (h["date"], h["commit"]))[0] if hist else None
             place = {k: v for k, v in l.items() if k != "block"}
             place["introduced"] = {k: first[k] for k in ("commit", "author", "date")} if first else None
             place["current"] = True
+            place["tier"] = row_tier(rules, l["rules"], g["verified"])
             entry["places"].append(place)
         secrets.append(entry)
     for gid, entries in sorted(history_only.items()):
@@ -573,18 +581,20 @@ def build(args, groups, history_only, catalog):
         verified = any(x["verified"] for x in entries)
         probe = {"_value": e["_value"], "rules": rules, "identifiers": set(), "locations": []}
         secrets.append({"ids": [gid], "type": match_type(catalog, probe).get("name", "Unclassified secret"),
-                        "verified": verified, "tier": tier_of(rules, verified),
-                        "rules": rule_order(rules), "uses": [],
+                        "verified": verified, "rules": rule_order(rules), "uses": [],
                         "places": [{"file": e["file"], "line": e["line"], "rules": rule_order(rules), "name": None,
                                     "context": "removed from the code, still in git history", "stored_in": "git history",
-                                    "introduced": {k: e[k] for k in ("commit", "author", "date")}, "current": False}]})
+                                    "introduced": {k: e[k] for k in ("commit", "author", "date")}, "current": False,
+                                    "tier": tier_of(rules, verified)}]})
     order = {t: i for i, t in enumerate(TIERS)}
+    for s in secrets:
+        s["tier"] = min((p["tier"] for p in s["places"]), key=order.get)  # its most severe row, for sorting
     secrets.sort(key=lambda s: (order[s["tier"]], not s["places"][0]["current"], s["type"], s["ids"][0]))
     for n, s in enumerate(secrets, start=1):
         s["ref"] = "S%d" % n
     rule_ids = gitleaks_rule_ids(args.root, args.config)
     cases, unmarked = check_cases(args.root, files, groups, rule_ids)
-    counts = {t: sum(1 for s in secrets if s["tier"] == t) for t in order}
+    counts = {t: sum(1 for s in secrets for p in s["places"] if p["tier"] == t) for t in order}  # rows
     commits = git(args.root, "rev-list", "--count", "HEAD").strip() or "?"
     return {"scope": {"ref": args.ref, "sha": args.sha, "commits": commits, "rules": rule_ids},
             "gate": "FAILED" if counts["BLOCK"] else "PASSED", "counts": counts, "secrets": secrets,
@@ -618,7 +628,7 @@ def used_by(args, s, place, md=True):
 
 
 def place_rules(s, place):
-    return [r for r in place["rules"] if r != "same value"] or s["rules"][:1] or ["unknown"]
+    return [r for r in place["rules"] if r != "same value"] or s["rules"] or ["unknown"]
 
 
 def summary(args, report):
@@ -634,21 +644,20 @@ def summary(args, report):
            "| INFO | %d | %s | report only | passes |" % (c["INFO"], TIER_TEXT["INFO"]), "",
            "Report: `secrets-gate.sarif` in the `secrets-reports` artifact.", ""]
     for tier in ("BLOCK", "WARNING"):
-        rows = [s for s in report["secrets"] if s["tier"] == tier]
+        rows = [(s, p) for s in report["secrets"] for p in s["places"] if p["tier"] == tier]
         out += ["### %s: %s (%d)" % (tier, TIER_TEXT[tier], len(rows)), ""]
         if not rows:
             out += ["None.", ""]
             continue
         out += ["| Secret | Rule ID | Location | Commit | Author | Date | Used by |", "|---|---|---|---|---|---|---|"]
-        for s in rows:
-            for p in s["places"]:
-                intro = p["introduced"] or {}
-                location = link(args, p["file"], p["line"]) if p["current"] else "`%s:%s` (at %s)" % (
-                    p["file"], p["line"], (intro.get("commit") or "?")[:7])
-                out.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
-                    s["ref"], cell(s["type"]), cell(", ".join(place_rules(s, p))), location,
-                    commit_link(args, intro.get("commit")), cell(intro.get("author", "—")),
-                    intro.get("date", "—"), cell(used_by(args, s, p))))
+        for s, p in rows:
+            intro = p["introduced"] or {}
+            location = link(args, p["file"], p["line"]) if p["current"] else "`%s:%s` (at %s)" % (
+                p["file"], p["line"], (intro.get("commit") or "?")[:7])
+            out.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
+                s["ref"], cell(s["type"]), cell(", ".join(place_rules(s, p))), location,
+                commit_link(args, intro.get("commit")), cell(intro.get("author", "—")),
+                intro.get("date", "—"), cell(used_by(args, s, p))))
         out.append("")
     return "\n".join(out)
 
@@ -668,14 +677,14 @@ def sarif(args, report):
             added = "added in %s by %s on %s" % ((intro.get("commit") or "?")[:7], intro.get("author", "?"),
                                                  intro.get("date", "?")) if intro else "commit unknown"
             text = "%s %s · %s (%s) · %s · %s · used by: %s" % (
-                s["ref"], s["type"], s["tier"], TIER_TEXT[s["tier"]], ", ".join(ids), added, used_by(args, s, p, md=False))
+                s["ref"], s["type"], p["tier"], TIER_TEXT[p["tier"]], ", ".join(ids), added, used_by(args, s, p, md=False))
             result = {
-                "ruleId": ids[0], "ruleIndex": rule_ids.index(ids[0]), "level": SARIF_LEVEL[s["tier"]],
+                "ruleId": ids[0], "ruleIndex": rule_ids.index(ids[0]), "level": SARIF_LEVEL[p["tier"]],
                 "message": {"text": text},
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": p["file"]},
                                                     "region": {"startLine": max(1, int(p["line"] or 1))}}}],
                 "partialFingerprints": {"secretSha256Prefix/v1": s["ids"][0]},
-                "properties": {"tier": s["tier"], "secret": s.get("ref"), "secretType": s["type"],
+                "properties": {"tier": p["tier"], "secret": s.get("ref"), "secretType": s["type"],
                                "verified": s["verified"], "ruleIds": ids, "foundBy": s["rules"],
                                "commit": intro.get("commit"), "author": intro.get("author"), "date": intro.get("date"),
                                "usedBy": used_by(args, s, p, md=False), "storedIn": p.get("stored_in"),

@@ -63,7 +63,9 @@ Open the workflow run in the Actions tab.
 
 Gitleaks and TruffleHog scan the **whole codebase**: every commit of history plus the current files, not only the
 commits of the push or pull request. TruffleHog keeps live verification on: it checks each candidate against the
-provider's API. The Secrets Gate merges both scanners' findings by value and sorts each one:
+provider's API. The Secrets Gate merges both scanners' findings by value and gives each row (one file and line)
+a tier from what the scanners flagged at that row. A secret in two places, such as an AWS key ID on one line and
+its secret on the next, can have rows in different tiers:
 
 | Tier | When | Where it shows | Gate |
 |---|---|---|---|
