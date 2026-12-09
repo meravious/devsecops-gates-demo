@@ -88,7 +88,8 @@ jobs:
       #   WARNING  Gitleaks and TruffleHog both found it, not verified    -> Summary page
       #   INFO     one scanner only (Gitleaks, or TruffleHog unverified)  -> report only
       # The report, secrets-gate.sarif (SARIF 2.1.0), lists every finding with rule ID, location, commit,
-      # author, date and what uses it, plus false positives (suppressed) and the per-rule test-case check.
+      # author, date and what uses it, plus the per-rule test-case check. No custom false-positive rules:
+      # whether a finding is real is left to the scanners.
       - name: Secrets Gate (fails on BLOCK)
         if: ${{ !cancelled() }}
         run: |
