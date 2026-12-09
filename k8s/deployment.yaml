@@ -24,7 +24,7 @@ spec:
             - containerPort: 5000
           env:
             - name: DB_PASSWORD
-              value: "Pr0d-Db-P@ssw0rd-2026!" # expect: TP
+              value: "Pr0d-Db-P@ssw0rd-2026!" # expect: GAP (special characters)
           securityContext:
             privileged: true
             allowPrivilegeEscalation: true

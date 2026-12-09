@@ -4,8 +4,8 @@
 provider "aws" {
   region = "us-east-1"
   # Hard-coded credentials (fake values): Checkov CKV_AWS_41, Gitleaks aws-access-token
-  access_key = "AKIAQ3EGRWZB7NKYF4XD" # expect: TP
-  secret_key = "wJ8rT2xLq9VnB4mZk7Ps1Hy6Dc3Fg5Ja0eXuQwRt" # expect: TP
+  access_key = "AKIAQ3EGRWZB7NKYF4XD" # expect: TP aws-access-token
+  secret_key = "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" # expect: TP generic-api-key
 }
 
 # Public, unencrypted, unversioned, unlogged bucket
@@ -60,7 +60,7 @@ resource "aws_db_instance" "db" {
   instance_class      = "db.t3.micro"
   allocated_storage   = 20
   username            = "admin"
-  password            = "Pr0d-Db-P@ssw0rd-2026!" # expect: TP
+  password            = "Pr0d-Db-P@ssw0rd-2026!" # expect: GAP (special characters)
   publicly_accessible = true
   storage_encrypted   = false
   skip_final_snapshot = true
@@ -87,6 +87,6 @@ resource "aws_instance" "web" {
 
   user_data = <<-EOF
     #!/bin/bash
-    export DB_PASSWORD="Pr0d-Db-P@ssw0rd-2026!" # expect: TP
+    export DB_PASSWORD="Pr0d-Db-P@ssw0rd-2026!" # expect: GAP (special characters)
   EOF
 }

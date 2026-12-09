@@ -9,7 +9,7 @@ const _ = require('lodash');
 const app = express();
 
 // Hard-coded secret (fake value)
-const JWT_SECRET = 'Zx7TvB4nR1sW6yHc8PdJ0eUaf3Kq9Lm2Qw5Er8Ty'; // expect: TP
+const JWT_SECRET = 'Zx7TvB4nR1sW6yHc8PdJ0eUaf3Kq9Lm2Qw5Er8Ty'; // expect: TP generic-api-key
 
 // Command injection
 app.get('/ping', (req, res) => {

@@ -5,7 +5,7 @@ FROM python:3.9-slim-bullseye
 # Relative WORKDIR: Hadolint DL3000 (error)
 WORKDIR app
 
-# expect: TP (next line). Secret in an image layer: Checkov / Trivy misconfiguration
+# expect: GAP (next line; special characters). Secret in an image layer: Checkov / Trivy misconfiguration
 ENV DB_PASSWORD="Pr0d-Db-P@ssw0rd-2026!"
 
 # ADD for local files: Hadolint DL3020 (error)

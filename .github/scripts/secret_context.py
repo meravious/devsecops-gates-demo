@@ -6,7 +6,8 @@ only (no AI, no network):
   * a verdict per finding: real secret, or false positive with the reason (catalog false_positive_rules)
   * where the secret sits in the product and what uses it (parsers for Python, JS, Terraform, Kubernetes, Dockerfile)
   * the type of each secret (catalog secret_types)
-  * a check of the report against the test-case markers in the code ("expect: TP" / "expect: FP")
+  * a check of the report against the test-case markers in the code, per Gitleaks rule
+    ("expect: TP <rule>", "expect: FP <rule>", "expect: GAP" = real secret no rule catches)
 
 Inputs : Gitleaks JSON for the working tree and for git history (unredacted, kept out of artifacts),
          TruffleHog JSON lines (optional), .github/secret-catalog.json.
@@ -34,7 +35,7 @@ SKIP_FILES = (".gitleaks.toml", ".github/secret-catalog.json", ".github/scripts/
 GENERIC_NAMES = {"value", "password", "passwd", "pwd", "secret", "key", "token", "api_key", "apikey"}
 IDENT_BEFORE_VALUE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"']?$")
 IDENT_BEFORE_URL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[\"']?\]?\s*[:=]\s*[\"']?[A-Za-z][A-Za-z0-9+.-]*://[^\"'\s]*$")
-MARKER_RE = re.compile(r"(?:#|//)\s*expect:\s*(TP|FP)\b")
+MARKER_RE = re.compile(r"(?:#|//)\s*expect:\s*(TP|FP|GAP)\b(?:[ \t]+([a-z][a-z0-9-]*[a-z0-9]))?")
 # Settings a framework reads by itself, so no line of the app's own code references them.
 FRAMEWORK_READS = {
     ("Flask app config", "SECRET_KEY"): "signs session cookies (read by Flask itself)",
@@ -446,6 +447,7 @@ def analyse(args):
         merged.append(g)
 
     # what uses it: references to the names it is stored under, and framework reads
+    stored_lines = {(l["file"], l["line"]) for g in merged for l in g["locations"]}
     for g in merged:
         g["locations"].sort(key=lambda l: (l["file"], l["line"]))
         own = {(l["file"], l["line"]) for l in g["locations"]}
@@ -462,7 +464,7 @@ def analyse(args):
                 continue
             lines = read_text(root, path) or []
             for idx, text in enumerate(lines, start=1):
-                if (path, idx) in own or re.match(r"\s*(#|//)", text):
+                if (path, idx) in stored_lines or re.match(r"\s*(#|//)", text):
                     continue
                 n = next((n for n in names if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), text)), None)
                 if not n:
@@ -477,37 +479,44 @@ def analyse(args):
     return merged, history_only, catalog
 
 
-def check_cases(root, files, groups):
-    """Compare the report with the 'expect: TP|FP' markers in the code."""
+def gitleaks_rule_ids(root, config):
+    return [m.group(1) for m in (re.match(r'id\s*=\s*"([^"]+)"', l) for l in read_text(root, config) or []) if m]
+
+
+def check_cases(root, files, groups, rule_ids):
+    """Compare the report with the 'expect: TP|FP <rule>' and 'expect: GAP' markers in the code."""
     reported = {}
     for g in groups:
         for l in g["locations"]:
-            reported[(l["file"], l["line"])] = g
+            reported[(l["file"], l["line"])] = (g, [r for r in l["rules"] if r in rule_ids])
     cases = []
     for path in files:
         if path.endswith(".md") or path in SKIP_FILES:
             continue
-        lines = read_text(root, path) or []
-        for idx, text in enumerate(lines, start=1):
+        for idx, text in enumerate(read_text(root, path) or [], start=1):
             m = MARKER_RE.search(text)
-            if not m:
-                continue
-            target = idx
-            if re.match(r"\s*(#|//)", text):  # a comment-only line marks the next line
-                target = idx + 1
-            cases.append((path, target, m.group(1)))
+            if m:
+                target = idx + 1 if re.match(r"\s*(#|//)", text) else idx  # a comment-only line marks the next line
+                cases.append((path, target, m.group(1), m.group(2)))
     out = []
-    for path, line_no, expected in cases:
-        g = reported.get((path, line_no))
+    for path, line_no, expected, rule in cases:
+        g, flagged = reported.get((path, line_no), (None, []))
+        real = g is not None and g["verdict"]["real"]
         if g is None:
-            got, ok = "not reported", expected == "FP"
-        elif g["verdict"]["real"]:
-            got, ok = "real secret", expected == "TP"
+            got = "not reported"
+        elif real:
+            got = "real secret: " + (", ".join(flagged) if flagged else "TruffleHog only")
         else:
-            got, ok = "false positive: " + g["verdict"]["reason"], expected == "FP"
-        out.append({"file": path, "line": line_no, "expected": expected, "report": got, "ok": ok})
+            got = "false positive: %s%s" % (g["verdict"]["reason"], " (%s)" % ", ".join(flagged) if flagged else "")
+        if expected == "TP":
+            ok = real and (rule in flagged if rule else bool(flagged))
+        elif expected == "FP":
+            ok = not real
+        else:
+            ok = not flagged
+        out.append({"file": path, "line": line_no, "expected": expected, "rule": rule, "report": got, "ok": ok})
     marked = {(c["file"], c["line"]) for c in out}
-    unmarked = sorted(k for k in reported if k not in marked)
+    unmarked = sorted(k for k, (g, flagged) in reported.items() if flagged and k not in marked)
     return out, unmarked
 
 
@@ -538,9 +547,10 @@ def build(args, groups, history_only, catalog):
         fp = false_positive(catalog, {"_value": e["_value"], "rules": {e["rule"]}})
         hist.append({"id": gid, "rule": e["rule"], "file": e["file"], "line": e["line"], "commit": e["commit"],
                      "author": e["author"], "date": e["date"], "false_positive": fp and fp["reason"]})
-    cases, unmarked = check_cases(args.root, files, groups)
+    rule_ids = gitleaks_rule_ids(args.root, args.config)
+    cases, unmarked = check_cases(args.root, files, groups, rule_ids)
     commits = git(args.root, "rev-list", "--count", "HEAD").strip() or "?"
-    return {"scope": {"ref": args.ref, "sha": args.sha, "commits": commits},
+    return {"scope": {"ref": args.ref, "sha": args.sha, "commits": commits, "rules": rule_ids},
             "secrets": secrets, "history_only": hist, "test_cases": cases,
             "unmarked_findings": [{"file": f, "line": l} for f, l in unmarked]}
 
@@ -576,6 +586,7 @@ def markdown(args, report):
            "Full scan of `%s` at `%s`: the current files and all %s commits of history. Fixed rules, no AI "
            "(`.gitleaks.toml`, `.github/secret-catalog.json`). Secret values and email addresses are never shown." % (
                sc["ref"] or "HEAD", (sc["sha"] or "")[:7] or "HEAD", sc["commits"]), "",
+           "Gitleaks rules (%d): %s" % (len(sc["rules"]), ", ".join("`%s`" % r for r in sc["rules"])), "",
            "**%d real secrets in %d places** · %d only in git history · TruffleHog verified: %d" % (
                len(real), places, len(report["history_only"]), verified), "",
            "| Secret | Rule ID | Location | Commit | Author | Date | Used by |",
@@ -600,15 +611,28 @@ def markdown(args, report):
     cases = report["test_cases"]
     if cases:
         bad = [c for c in cases if not c["ok"]]
-        out += ["### Test cases: %d/%d as expected%s" % (len(cases) - len(bad), len(cases), "" if not bad else " · %d wrong" % len(bad)), "",
-                "<details><summary>Show the %d marked cases (TP %d, FP %d)%s</summary>" % (
-                    len(cases), sum(c["expected"] == "TP" for c in cases), sum(c["expected"] == "FP" for c in cases),
-                    "" if not report["unmarked_findings"] else " · %d findings without a marker" % len(report["unmarked_findings"])), "",
+        out += ["### Test cases: %d/%d as expected%s" % (len(cases) - len(bad), len(cases), "" if not bad else " \u00b7 %d wrong" % len(bad)), "",
+                "| Gitleaks rule | True positives caught | False positives kept out |", "|---|---|---|"]
+        for rule in report["scope"]["rules"]:
+            row = []
+            for kind in ("TP", "FP"):
+                mine = [c for c in cases if c["expected"] == kind and c["rule"] == rule]
+                good = sum(1 for c in mine if c["ok"])
+                row.append("%d/%d %s" % (good, len(mine), "\u2705" if good == len(mine) else "\u274c") if mine else "no case")
+            out.append("| `%s` | %s | %s |" % (rule, row[0], row[1]))
+        gaps = [c for c in cases if c["expected"] == "GAP"]
+        if gaps:
+            caught = sum(1 for c in gaps if not c["ok"])
+            out.append("| none of these rules (known gaps) | %d real secrets no rule catches%s | |" % (
+                len(gaps), "" if not caught else ", %d now caught \u274c" % caught))
+        out += ["", "<details><summary>Show the %d marked cases%s</summary>" % (
+                    len(cases), "" if not report["unmarked_findings"] else " \u00b7 %d findings without a marker" % len(report["unmarked_findings"])), "",
                 "| Case | Expected | Report says | Result |", "|---|---|---|---|"]
         for c in sorted(cases, key=lambda c: (c["ok"], c["file"], c["line"])):
-            out.append("| %s | %s | %s | %s |" % (link(args, c["file"], c["line"]), c["expected"], cell(c["report"]), "✅" if c["ok"] else "❌"))
+            out.append("| %s | %s | %s | %s |" % (link(args, c["file"], c["line"]), c["expected"] + (" " + c["rule"] if c["rule"] else ""),
+                                                   cell(c["report"]), "\u2705" if c["ok"] else "\u274c"))
         for u in report["unmarked_findings"]:
-            out.append("| %s | — | reported, no marker | ⚠️ |" % link(args, u["file"], u["line"]))
+            out.append("| %s | \u2014 | reported, no marker | \u26a0\ufe0f |" % link(args, u["file"], u["line"]))
         out += ["", "</details>", ""]
     return "\n".join(out)
 
@@ -628,6 +652,7 @@ def main():
     p.add_argument("--gitleaks-history", help="Gitleaks JSON report of git history (unredacted)")
     p.add_argument("--trufflehog", help="TruffleHog JSON lines")
     p.add_argument("--catalog", default=".github/secret-catalog.json")
+    p.add_argument("--config", default=".gitleaks.toml", help="Gitleaks config (relative to --root), for the rule list")
     p.add_argument("--repo-url", default="", help="e.g. https://github.com/owner/repo, for links")
     p.add_argument("--sha", default="", help="commit being scanned, for links")
     p.add_argument("--ref", default="", help="branch being scanned")
