@@ -57,6 +57,29 @@ Open the workflow run in the Actions tab.
   `container-reports`, `iac-reports` with the raw JSON / SARIF / text from each tool.
 - **Job logs:** the evaluate steps print why each gate failed.
 
+## Secret context report
+
+The Secrets Gate also writes a **Secret context report** to the run's Summary page and to
+`secrets-reports` (`secret-context.md`, `secret-context.json`). For each secret found it answers:
+
+1. **Where it is in the code:** file, line, the name it is stored under, and the function, route,
+   Terraform resource or Kubernetes container it sits in.
+2. **Where it is used and who owns it:** code that reads the name, every other place the same value is stored
+   (image layers, Kubernetes spec, Terraform state, EC2 user data), the owning team, and who committed it (name only).
+3. **Who is affected if it is rotated:** the components to change in one release, the teams to notify, and the
+   impact for that type of secret.
+
+It uses fixed rules only, no AI: Gitleaks (working tree and git history) and TruffleHog results, exact value
+matching, simple file parsers (`.github/scripts/secret_context.py`, Python standard library) and two rule files:
+
+- `.gitleaks.toml`: the default Gitleaks rules plus rules for passwords and secrets assigned to a literal.
+- `.github/secret-catalog.json`: path → component and owning team (demo names: replace with your teams), and
+  secret type → what it belongs to, rotation impact and steps. A `CODEOWNERS` file, if present, overrides the owners.
+
+Secret values and email addresses never reach the report: a secret is named by the first 12 hex digits of its
+SHA-256, and the script refuses to write output that contains a value or an email address. What the repository
+cannot show (who else uses a key outside it) is listed as a check to run at the provider.
+
 ## Changes from the OWASP example
 
 Gate rules are unchanged. The changes only make every tool run and report:

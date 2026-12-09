@@ -1,0 +1,22 @@
+# Gitleaks config: the default rules plus two rules for secrets assigned to a plain literal,
+# which the defaults miss (for example DB_PASSWORD = "..." or app.config["SECRET_KEY"] = "...").
+# Used by the gate's Gitleaks step and by the secret context report.
+
+title = "devsecops-gates-demo"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hardcoded-password"
+description = "Password assigned to a string literal"
+regex = '''(?i)[a-z0-9_]*(?:password|passwd|pwd)[a-z0-9_]*["']?\]?\s*[:=]\s*["']([^"'\s]{8,})["']'''
+secretGroup = 1
+keywords = ["password", "passwd", "pwd"]
+
+[[rules]]
+id = "hardcoded-secret-assignment"
+description = "Secret or token assigned to a string literal"
+regex = '''(?i)[a-z0-9_]*(?:secret|token)[a-z0-9_]*["']?\]?\s*[:=]\s*["']([^"'\s]{16,})["']'''
+secretGroup = 1
+keywords = ["secret", "token"]

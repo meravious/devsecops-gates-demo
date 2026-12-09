@@ -13,6 +13,9 @@
 #   - setup-python pins the Python used by Semgrep and the license check.
 #   - TruffleHog gets a second, report-only pass without --only-verified, because the fake
 #     secrets in this repo can never verify.
+#   - The Secrets Gate adds a secret context report (.github/scripts/secret_context.py, rules in
+#     .gitleaks.toml and .github/secret-catalog.json): for each secret, where it is in the code, what
+#     uses it and who owns it, and who is affected if it is rotated. Fixed rules, no AI; report only.
 # The page says to pin third-party actions to full commit SHAs in production. Tags are kept here,
 # as on the page, for readability.
 
@@ -64,6 +67,37 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Secret context report (report only): where each secret is, what uses it, who is affected by
+      # rotating it. Fixed rules, no AI. The unredacted Gitleaks reports stay in RUNNER_TEMP, are never
+      # uploaded and are deleted at the end of the job.
+      - name: Gitleaks scans for the context report (unredacted, not uploaded)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          for mode in tree history; do
+            extra=""; [ "$mode" = tree ] && extra="--no-git"
+            docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -v "$RUNNER_TEMP:/out" \
+              zricethezav/gitleaks:v8.30.1 detect $extra --source /repo --config /repo/.gitleaks.toml \
+              --no-banner --log-level warn --report-format json \
+              --report-path "/out/gitleaks-$mode.json" --exit-code 0
+          done
+
+      - name: Secret context report (report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/secret_context.py --root . \
+            --gitleaks "$RUNNER_TEMP/gitleaks-tree.json" \
+            --gitleaks-history "$RUNNER_TEMP/gitleaks-history.json" \
+            --trufflehog trufflehog-all.json \
+            --catalog .github/secret-catalog.json \
+            --md secret-context.md --json secret-context.json
+          cat secret-context.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete unredacted Gitleaks reports
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/gitleaks-tree.json" "$RUNNER_TEMP/gitleaks-history.json"
+
       - name: Upload secrets reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -72,6 +106,8 @@ jobs:
           path: |
             trufflehog-all.json
             results.sarif
+            secret-context.md
+            secret-context.json
           if-no-files-found: warn
 
   sast-gate:
