@@ -371,24 +371,31 @@ def analyse(args):
     for f in load_json_lines(args.trufflehog):
         meta = (f.get("SourceMetadata") or {}).get("Data") or {}
         src = meta.get("Git") or meta.get("Filesystem") or {}
-        raw = f.get("Raw") or ""
+        raw, raw2 = f.get("Raw") or "", f.get("RawV2") or ""
         if not raw:
             continue
+        # A detector that pairs two values reports the first in Raw and both in RawV2 ("<first>:<second>"),
+        # e.g. AWS: key ID and secret. The second part is a finding of its own, on the line where it sits.
+        parts = [raw]
+        if raw2.startswith(raw) and len(raw2) > len(raw) + 8:
+            parts.append(raw2[len(raw) + 1:])
         path, line_no = rel(src.get("file", "")), src.get("line") or 0
-        label, verified, first = "trufflehog:" + f.get("DetectorName", "?"), bool(f.get("Verified")), raw.splitlines()[0]
-        if path in tracked:
-            lines = read_text(root, path) or []
-            current = line_no if 0 < line_no <= len(lines) and first in lines[line_no - 1] else next(
-                (i for i, text in enumerate(lines, start=1) if first in text), None)
-            if current:
-                g = group_for(raw)
-                g["detectors"].add(label)
-                g["verified"] |= verified
-                g["found"].setdefault((path, current), set()).add(label)
-        if src.get("commit"):
-            history.append({"commit": src["commit"], "author": no_email(src.get("email", "?")) or "?",
-                            "date": (src.get("timestamp") or "")[:10], "file": path, "line": line_no,
-                            "rule": label, "verified": verified, "_value": raw})
+        label, verified = "trufflehog:" + f.get("DetectorName", "?"), bool(f.get("Verified"))
+        for value in parts:
+            first, current = value.splitlines()[0], None
+            if path in tracked:
+                lines = read_text(root, path) or []
+                current = line_no if 0 < line_no <= len(lines) and first in lines[line_no - 1] else next(
+                    (i for i, text in enumerate(lines, start=1) if first in text), None)
+                if current:
+                    g = group_for(value)
+                    g["detectors"].add(label)
+                    g["verified"] |= verified
+                    g["found"].setdefault((path, current), set()).add(label)
+            if src.get("commit"):
+                history.append({"commit": src["commit"], "author": no_email(src.get("email", "?")) or "?",
+                                "date": (src.get("timestamp") or "")[:10], "file": path, "line": current or line_no,
+                                "rule": label, "verified": verified, "_value": value})
 
     for f in load_json(args.gitleaks_history, []):
         value = f.get("Secret")
