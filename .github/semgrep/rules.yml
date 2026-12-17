@@ -1,0 +1,36 @@
+# Local Semgrep rules for the #303 SAST gate (mock-up).
+# Added 2026-12-17: the registry packs p/javascript and p/owasp-top-ten missed web/server.js
+# exec("ping -c 1 " + req.query.host) in run 49975395077.
+rules:
+  - id: express-request-to-child-process
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Request data reaches a child_process command. An attacker can run OS commands (C-01, CWE-78).
+      Pass arguments as an array to execFile or spawn without a shell, and validate them.
+    metadata:
+      cwe:
+        - "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+      category: security
+    pattern-sources:
+      - pattern: $REQ.query
+      - pattern: $REQ.body
+      - pattern: $REQ.params
+      - pattern: $REQ.headers
+    pattern-sinks:
+      # exec imported by name: const { exec } = require("child_process")
+      - patterns:
+          - pattern-either:
+              - pattern: exec($CMD, ...)
+              - pattern: execSync($CMD, ...)
+          - focus-metavariable: $CMD
+      # exec called on the module object: child_process.exec(...); the name check keeps RegExp.exec out
+      - patterns:
+          - pattern-either:
+              - pattern: $CP.exec($CMD, ...)
+              - pattern: $CP.execSync($CMD, ...)
+          - metavariable-regex:
+              metavariable: $CP
+              regex: ^(child_process|childProcess|cp)$
+          - focus-metavariable: $CMD

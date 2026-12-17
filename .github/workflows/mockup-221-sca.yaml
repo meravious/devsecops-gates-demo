@@ -4,6 +4,7 @@
 #   C-02 Restrictive license -> Trivy license scan (Trivy "forbidden" = CRITICAL, "restricted" = HIGH)
 #   C-03 SBOM via REST API   -> Trivy CycloneDX SBOM
 # Test-only change: C-03 also runs on pull requests, so the test can see it.
+# 2026-12-17: a findings report on the run's Summary page.
 name: SCA Gate Pipeline
 
 on:
@@ -74,6 +75,31 @@ jobs:
           name: sbom-${{ github.sha }}
           path: sbom.cdx.json
 
+      # Report: each control's result and findings on the run's Summary page
+      - name: "Report: findings"
+        if: always()
+        env:
+          KEV: ${{ steps.kev.outcome }}
+          LICENSE: ${{ steps.license.outcome }}
+          SBOM: ${{ steps.sbom.outputs.status || 'missing' }}
+        run: |
+          {
+            echo "## #221 SCA gate"
+            echo
+            echo "| Control | Result |"
+            echo "|---|---|"
+            echo "| C-01 CVE in CISA KEV | $KEV |"
+            echo "| C-02 Restrictive license | $LICENSE |"
+            echo "| C-03 CycloneDX SBOM | $SBOM ($(jq '(.components // []) | length' sbom.cdx.json 2>/dev/null || echo 0) components) |"
+            echo
+            echo "### C-01 KEV hits (package, version, advisory, CVE)"
+            if [ -s kev-hits.txt ]; then sed 's/^/- /' kev-hits.txt; else echo "- none"; fi
+            echo
+            echo "### C-02 license hits (severity, license, package)"
+            if [ -s license-hits.txt ]; then sed 's/^/- /' license-hits.txt; else echo "- none"; fi
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Final Gate: KEV CVE, Restrictive license, missing SBOM or failed scan -> FAIL
   sca-gate-summary:
     name: "SCA Gate Summary"
@@ -91,6 +117,8 @@ jobs:
           echo "KEV: $KEV | License: $LICENSE | SBOM: $SBOM"
           if [ "$JOB" != "success" ] || [ "$KEV" != "success" ] || [ "$LICENSE" != "success" ] || [ "$SBOM" != "generated" ]; then
             echo "SCA Gate: FAILED"
+            echo "### SCA Gate: FAILED (KEV: $KEV, License: $LICENSE, SBOM: $SBOM, scan job: $JOB)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "SCA Gate: PASSED"
+          echo "### SCA Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
