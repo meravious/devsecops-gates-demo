@@ -1,0 +1,1 @@
+# Trivy ignore file for the #211 mock-up test. Empty on purpose: no baseline findings.
