@@ -2,6 +2,12 @@
 # CHANGE: SonarQube (commercial server) and CodeQL (needs GitHub Code Security on a private repo) are
 #         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-05, which is
 #         the block rule's own wording ("a finding tagged CWE-78" and so on). No Maven, no Java.
+# Fixes after the 2026-12-17 runs:
+#   - local rules in .github/semgrep/ add the Node child_process sink the registry packs missed
+#   - reviewed false positives are marked "# nosemgrep" in the code; the report lists every such mark,
+#     so a reviewer sees each one (protect them with CODEOWNERS in a real repo)
+#   - C-04 (CWE-77): Semgrep tags shell injection as CWE-78, so the report shows CWE-78 under C-01/C-04
+#   - a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence
 name: SAST Gate Pipeline
 
 on:
@@ -29,7 +35,8 @@ jobs:
       - name: Scan with Semgrep CE
         run: |
           semgrep scan --metrics=off --json --output semgrep.json \
-            --config p/python --config p/javascript --config p/owasp-top-ten .
+            --config p/python --config p/javascript --config p/owasp-top-ten \
+            --config .github/semgrep/ .
       - name: Count C-01 to C-05 findings
         id: count
         run: |
@@ -37,8 +44,83 @@ jobs:
                   | test("^CWE-(78|22|89|77|79):")] | any)
                  | "\(.check_id) \(.path):\(.start.line) \(.extra.metadata.cwe | if type == "string" then . else join(" | ") end)"' semgrep.json
           echo "errors: $(jq '.errors | length' semgrep.json)"
+          jq -r '.errors[]? | "error: \(.type // "-") \(.path // "-"): \(.message // "-" | .[0:200])"' semgrep.json
           echo "found=$(jq '[.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
                   | test("^CWE-(78|22|89|77|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
+
+      # Report on the run's Summary page (also printed to this log): each control PASS or FAIL, then each
+      # control's findings with evidence (rule, file:line, message, the source lines). Raw output is in the
+      # evidence-303 artifact. C-04 counts CWE-77 and CWE-78, because Semgrep tags command injection CWE-78.
+      - name: "Report: controls, findings, evidence"
+        if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          if [ -s semgrep.json ]; then
+            jq '[.results[] | . as $r
+              | [.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[] | capture("^CWE-(?<n>[0-9]+):") | .n] as $cwe
+              | {rule: (.check_id | split(".") | last), path, line: .start.line, end: .end.line, cwe: $cwe,
+                 msg: (.extra.message | gsub("\\s+"; " ") | .[0:240])}]' semgrep.json > hits.json
+          fi
+          count() { jq --arg re "$1" '[.[] | select(any(.cwe[]; test($re)))] | length' hits.json 2>/dev/null || echo "-"; }
+          res() { if [ "$1" = "-" ]; then echo "ERROR (semgrep.json missing)"; elif [ "$1" -gt 0 ]; then echo FAIL; else echo PASS; fi; }
+          n1=$(count '^78$'); n2=$(count '^22$'); n3=$(count '^89$'); n4=$(count '^(77|78)$'); n5=$(count '^79$')
+          total=$(count '^(78|22|89|77|79)$')
+          if [ "$total" = "0" ]; then gate=PASSED; else gate=FAILED; fi
+          section() {  # control, rule text, cwe regex, note
+            n=$(count "$3"); echo "### $1 $2: $(res "$n")"
+            [ -n "$4" ] && echo "$4"
+            [ "$n" = 0 ] && echo "No findings."
+            jq -r --arg re "$3" '.[] | select(any(.cwe[]; test($re))) | [.rule, .path, (.line | tostring), (.end | tostring), ("CWE-" + (.cwe | join(", CWE-"))), .msg] | @tsv' hits.json 2>/dev/null |
+            while IFS=$'\t' read -r rule path line end cwe msg; do
+              [ "$end" -gt $((line + 4)) ] && end=$((line + 4))
+              echo "#### $rule · \`$path:$line\` · $cwe"
+              echo "$msg"
+              echo '```'
+              awk -v s="$line" -v e="$end" 'NR >= s && NR <= e { printf "%d | %s\n", NR, $0 }' "$path"
+              echo '```'
+            done
+            echo; }
+          {
+            echo "## #303 SAST gate: $gate"
+            echo "Run: $RUN_URL · Evidence: artifact \`evidence-303\` (semgrep.json, this report)"
+            echo
+            echo "| Control | Rule | Result | Findings |"
+            echo "|---|---|---|---|"
+            echo "| C-01 | OS command injection (CWE-78) | **$(res "$n1")** | $n1 |"
+            echo "| C-02 | Path traversal (CWE-22) | **$(res "$n2")** | $n2 |"
+            echo "| C-03 | SQL injection (CWE-89) | **$(res "$n3")** | $n3 |"
+            echo "| C-04 | Command injection (CWE-77, or CWE-78 as Semgrep tags it) | **$(res "$n4")** | $n4 |"
+            echo "| C-05 | Cross-site scripting (CWE-79) | **$(res "$n5")** | $n5 |"
+            echo
+            section C-01 "OS command injection (CWE-78)" '^78$'
+            section C-02 "Path traversal (CWE-22)" '^22$'
+            section C-03 "SQL injection (CWE-89)" '^89$'
+            echo "### C-04 Command injection (CWE-77): $(res "$n4")"
+            echo "Semgrep tags command injection CWE-78, so C-04 has the same findings as C-01 above ($n4)."
+            echo
+            section C-05 "Cross-site scripting (CWE-79)" '^79$'
+            echo "### Reviewed false positives (nosemgrep marks; each needs a reviewer)"
+            if grep -rn --include=*.py --include=*.js --include=*.ts "nosemgrep" . > nosem.txt; then
+              sed -E 's/^([^:]+):([0-9]+):[[:space:]]*/- `\1:\2` /' nosem.txt
+            else
+              echo "- none"
+            fi
+            echo
+            echo "### Semgrep scan errors: $(jq '.errors | length' semgrep.json 2>/dev/null || echo unknown) (do not block)"
+            jq -r '.errors[]? | "- \(.type | if type == "array" then .[0] else . end) in `\(.path // "-")`"' semgrep.json 2>/dev/null | sort | uniq -c | sed -E 's/^ *([0-9]+) (.*)$/\2 (x\1)/'
+            echo
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-303
+          path: |
+            semgrep.json
+            report.md
 
   # Final Gate: any finding -> FAIL
   sast-gate-summary:
@@ -51,6 +133,8 @@ jobs:
         run: |
           if [ "${{ needs.semgrep-scan.result }}" != "success" ] || [ "${{ needs.semgrep-scan.outputs.found }}" != "0" ]; then
             echo "SAST Gate: FAILED"
+            echo "### SAST Gate: FAILED (scan job: ${{ needs.semgrep-scan.result }}, found: ${{ needs.semgrep-scan.outputs.found }})" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "SAST Gate: PASSED"
+          echo "### SAST Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
