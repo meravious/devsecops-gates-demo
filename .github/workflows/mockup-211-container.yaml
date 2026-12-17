@@ -3,7 +3,8 @@
 #   CHANGE 1: Black Duck job removed (commercial, no free tier). Trivy + KEV filter covers C-01.
 #   CHANGE 2: KEV feed read from a pinned cisagov/kev-data commit, not cisa.gov
 #             (cisa.gov often refuses GitHub-hosted runner IPs).
-#   CHANGE 3 (2026-12-17): each scan writes a findings report to the run's Summary page.
+#   CHANGE 3 (2026-12-17): a report on the run's Summary page: each control PASS or FAIL, its findings and
+#             the evidence; raw scanner output in the evidence-211-* artifacts.
 name: Container Scanning Gate
 
 on:
@@ -39,18 +40,34 @@ jobs:
           echo "KEV CVEs found: $found"
           jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
             | [.Results[]?.Vulnerabilities[]? | select(.VulnerabilityID | IN($k[])) | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion)"] | unique[]' image.json
-          # Report: KEV CVEs in the image, as a table on the run's Summary page
-          {
-            echo "## #211 C-01: ${found:-unknown} CVE(s) in CISA KEV in the image"
-            echo
-            echo "| CVE | Package | Installed | Fixed in | Severity |"
-            echo "|---|---|---|---|---|"
-            jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
-              | [.Results[]?.Vulnerabilities[]? | select(.VulnerabilityID | IN($k[]))
-                 | "| \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "-") | \(.Severity) |"] | unique[]' image.json || true
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
           [ "$found" = "0" ]
+      # Report section for C-01: each KEV CVE with where it sits in the image and its KEV entry
+      - name: "Report: C-01 findings and evidence"
+        if: always()
+        run: |
+          set +e
+          mkdir -p evidence
+          if [ -s image.json ] && [ -s kev.json ]; then
+            jq --slurpfile img image.json '[.vulnerabilities[] as $v | $img[0].Results[]? | .Target as $t | .Vulnerabilities[]?
+              | select(.VulnerabilityID == $v.cveID) | . + {Target: $t, kev: $v}] | unique_by(.VulnerabilityID + .PkgName + (.PkgPath // ""))' kev.json > evidence/c01-hits.json
+            n=$(jq length evidence/c01-hits.json); if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi
+            {
+              echo "### C-01 Image has a CVE in CISA KEV: $res"
+              [ "$n" = 0 ] && echo "No findings."
+              jq -r '.[] | "#### \(.VulnerabilityID) · \(.PkgName) \(.InstalledVersion) · fixed in \(.FixedVersion // "no fix")\n- Where in the image: `\(.PkgPath // .Target)`\n- Severity: \(.Severity)\n- CISA KEV: added \(.kev.dateAdded), \"\(.kev.vulnerabilityName)\", known ransomware use: \(.kev.knownRansomwareCampaignUse)\n- Trivy: \(.Title // "-")"' evidence/c01-hits.json
+              echo
+            } > evidence/c01.md
+            cp image.json evidence/
+          else
+            n="-"; res="ERROR (scanner output missing)"
+            echo "### C-01 Image has a CVE in CISA KEV: $res" > evidence/c01.md
+          fi
+          echo "| C-01 | Image has a CVE in CISA KEV | **$res** | $n |" > evidence/c01.row
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-211-c01
+          path: evidence/
 
   # Scan 3: Trivy, Dockerfile (C-02)
   dockerfile-scan:
@@ -66,17 +83,45 @@ jobs:
             | select((.AVDID // .ID) | test("DS-?0*2$"))] | length' config.json)
           echo "Root-user findings: $found"
           jq -r '.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \(.Title)"' config.json
-          # Report: Dockerfile findings; only the root-user check (DS-0002) blocks
-          {
-            echo "## #211 C-02: ${found:-unknown} root-user finding(s) in the Dockerfile"
-            echo
-            echo "| Check | File | Title | Blocks the gate? |"
-            echo "|---|---|---|---|"
-            jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
-              | "| \(.ID) | \($t) | \(.Title) | \(if ((.AVDID // .ID) | test("DS-?0*2$")) then "yes (C-02)" else "no" end) |"' config.json || true
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
           [ "$found" = "0" ]
+      # Report section for C-02: the root-user finding, with the Dockerfile's USER lines as evidence
+      - name: "Report: C-02 findings and evidence"
+        if: always()
+        run: |
+          set +e
+          mkdir -p evidence
+          if [ -s config.json ]; then
+            jq '[.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
+              | select((.AVDID // .ID) | test("DS-?0*2$")) | . + {Target: $t}]' config.json > evidence/c02-hits.json
+            n=$(jq length evidence/c02-hits.json); if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi
+            {
+              echo "### C-02 Image runs as root: $res"
+              [ "$n" = 0 ] && echo "No findings."
+              jq -r '.[] | "#### \(.ID) · `\(.Target)` · \(.Title)\n\(.Message)"' evidence/c02-hits.json
+              if [ "$n" -gt 0 ]; then
+                for f in $(jq -r '.[].Target' evidence/c02-hits.json | sort -u); do
+                  echo "Evidence, from \`$f\`:"
+                  echo '```dockerfile'
+                  grep -n -i '^[[:space:]]*USER' "$f" || echo "(no USER instruction: the container runs as root)"
+                  grep -n -i -E '^[[:space:]]*(FROM|CMD|ENTRYPOINT)' "$f"
+                  echo '```'
+                done
+              fi
+              echo
+              echo "Other Dockerfile findings (do not block): $(jq -r '[.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") | select(((.AVDID // .ID) | test("DS-?0*2$")) | not) | "\(.ID) \(.Title)"] | if length == 0 then "none" else join("; ") end' config.json)"
+              echo
+            } > evidence/c02.md
+            cp config.json evidence/
+          else
+            n="-"; res="ERROR (scanner output missing)"
+            echo "### C-02 Image runs as root: $res" > evidence/c02.md
+          fi
+          echo "| C-02 | Image runs as root | **$res** | $n |" > evidence/c02.row
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-211-c02
+          path: evidence/
 
   # Final Gate: any failed scan -> FAIL
   container-gate-summary:
@@ -85,12 +130,31 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: evidence-211-*
+          path: evidence
+          merge-multiple: true
       - name: Check Gate Results
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          C01_JOB: ${{ needs.image-scan.result }}
+          C02_JOB: ${{ needs.dockerfile-scan.result }}
         run: |
-          if [ "${{ needs.image-scan.result }}" != "success" ] || [ "${{ needs.dockerfile-scan.result }}" != "success" ]; then
-            echo "Container Gate: FAILED"
-            echo "### Container Gate: FAILED (C-01 image scan: ${{ needs.image-scan.result }}, C-02 Dockerfile scan: ${{ needs.dockerfile-scan.result }})" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo "Container Gate: PASSED"
-          echo "### Container Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$C01_JOB" != "success" ] || [ "$C02_JOB" != "success" ]; then gate=FAILED; else gate=PASSED; fi
+          {
+            echo "## #211 Container gate: $gate"
+            echo "Run: $RUN_URL · Evidence: artifacts \`evidence-211-c01\` (image.json, KEV hits) and \`evidence-211-c02\` (config.json)"
+            echo
+            echo "| Control | Rule | Result | Findings |"
+            echo "|---|---|---|---|"
+            cat evidence/c01.row 2>/dev/null || echo "| C-01 | Image has a CVE in CISA KEV | **ERROR (no result, job: $C01_JOB)** | - |"
+            cat evidence/c02.row 2>/dev/null || echo "| C-02 | Image runs as root | **ERROR (no result, job: $C02_JOB)** | - |"
+            echo
+            cat evidence/c01.md evidence/c02.md 2>/dev/null
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          echo "Container Gate: $gate"
+          [ "$gate" = PASSED ]
