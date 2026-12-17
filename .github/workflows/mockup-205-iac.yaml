@@ -1,0 +1,74 @@
+# IaC security gate for #205 (mock-up)
+# Copied from Confluence #205 section 2.4. Test-only change: one "Test harness" step that prints
+# which check IDs matched, so the run log shows which controls fired. One fix after the 2026-12-17 runs:
+# the Trivy ID compare (see FIX below).
+name: IaC Security Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Scan: cloud templates (I-01, I-02), Kubernetes manifests and Helm charts (I-03, I-04)
+  iac-scan:
+    name: "IaC Scan"
+    runs-on: ubuntu-latest
+    outputs:
+      found: ${{ steps.count.outputs.found }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install checkov==3.4.15
+      - name: Count I-01 to I-04 findings
+        id: count
+        run: |
+          # I-01: CKV_AWS_1 (IAM policy with "*:*")
+          # I-02: CKV_AWS_24 (SSH), CKV_AWS_25 (RDP); add the network ACL check
+          checkov -d . --framework terraform,cloudformation \
+            --check CKV_AWS_1,CKV_AWS_24,CKV_AWS_25 \
+            --output json --soft-fail > checkov.json
+          # I-03: KSV017, KSV103, KSV009, KSV010, KSV008, KSV023, KSV022 (Pod Security Standards Baseline)
+          # I-04: KSV111 (cluster-admin binding), KSV044 (wildcard verbs and resources)
+          docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:latest \
+            config --misconfig-scanners kubernetes,helm --format json --output trivy.json .
+          iac=$(jq '[.. | objects | .failed_checks? // empty | .[]] | length' checkov.json)
+          # FIX (run 49975363098): Trivy prints IDs as KSV-0017, so "KSV017" never matched and I-03/I-04 counted 0.
+          # n() drops "AVD-", dashes and leading zeros, so KSV017, KSV-0017 and AVD-KSV-0017 all compare equal.
+          k8s=$(jq 'def n: gsub("^AVD-|-"; "") | sub("^KSV0*"; "KSV");
+            [.Results[]?.Misconfigurations[]? | select(.Status == "FAIL")
+            | select(.ID | n | IN(("KSV017","KSV103","KSV009","KSV010","KSV008","KSV023","KSV022","KSV111","KSV044") | n))]
+            | length' trivy.json)
+          echo "found=$((iac + k8s))" >> "$GITHUB_OUTPUT"
+
+      # Test harness only (not part of the mock-up): list what matched and every failed Trivy ID
+      - name: "Test harness: list findings"
+        if: always()
+        run: |
+          echo "== Checkov failed checks (gate set)"
+          jq -r '[.. | objects | .failed_checks? // empty | .[]] | .[] | "\(.check_id) \(.file_path) \(.resource)"' checkov.json || true
+          echo "== Trivy FAIL results (all IDs, gate counts only the listed ones)"
+          jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \($t)"' trivy.json | sort -u || true
+          echo "== found=${{ steps.count.outputs.found }}"
+
+  # Final Gate: any finding -> FAIL
+  iac-gate-summary:
+    name: "IaC Gate Summary"
+    needs: [iac-scan]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check Gate Results
+        run: |
+          if [ "${{ needs.iac-scan.result }}" != "success" ] || [ "${{ needs.iac-scan.outputs.found }}" != "0" ]; then
+            echo "IaC Gate: FAILED"
+            exit 1
+          fi
+          echo "IaC Gate: PASSED"
