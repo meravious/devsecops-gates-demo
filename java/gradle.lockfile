@@ -1,0 +1,5 @@
+# Test fixture for the #221 mock-up: should FAIL C-01.
+# log4j-core 2.14.1 carries CVE-2021-44228 (Log4Shell, in CISA KEV). Lockfile only, never built.
+org.apache.logging.log4j:log4j-api:2.14.1=runtimeClasspath
+org.apache.logging.log4j:log4j-core:2.14.1=runtimeClasspath
+empty=

@@ -1,0 +1,56 @@
+# SAST gate for #303 (mock-up), free-tools version approved by the owner on 2026-12-17.
+# CHANGE: SonarQube (commercial server) and CodeQL (needs GitHub Code Security on a private repo) are
+#         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-05, which is
+#         the block rule's own wording ("a finding tagged CWE-78" and so on). No Maven, no Java.
+name: SAST Gate Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep-scan:
+    name: "Semgrep Scan"
+    runs-on: ubuntu-latest
+    outputs:
+      found: ${{ steps.count.outputs.found }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install semgrep   # pin to a version before production use
+      - name: Scan with Semgrep CE
+        run: |
+          semgrep scan --metrics=off --json --output semgrep.json \
+            --config p/python --config p/javascript --config p/owasp-top-ten .
+      - name: Count C-01 to C-05 findings
+        id: count
+        run: |
+          jq -r '.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
+                  | test("^CWE-(78|22|89|77|79):")] | any)
+                 | "\(.check_id) \(.path):\(.start.line) \(.extra.metadata.cwe | if type == "string" then . else join(" | ") end)"' semgrep.json
+          echo "errors: $(jq '.errors | length' semgrep.json)"
+          echo "found=$(jq '[.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
+                  | test("^CWE-(78|22|89|77|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
+
+  # Final Gate: any finding -> FAIL
+  sast-gate-summary:
+    name: "SAST Gate Summary"
+    needs: [semgrep-scan]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check Gate Results
+        run: |
+          if [ "${{ needs.semgrep-scan.result }}" != "success" ] || [ "${{ needs.semgrep-scan.outputs.found }}" != "0" ]; then
+            echo "SAST Gate: FAILED"
+            exit 1
+          fi
+          echo "SAST Gate: PASSED"
