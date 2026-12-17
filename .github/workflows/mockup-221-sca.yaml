@@ -1,0 +1,96 @@
+# SCA gate for #221 (mock-up), free-tools version approved by the owner on 2026-12-17.
+# CHANGE: Black Duck SCA (commercial) is replaced by free tools:
+#   C-01 KEV CVE rule        -> OSV-Scanner + filter against a pinned cisagov/kev-data commit
+#   C-02 Restrictive license -> Trivy license scan (Trivy "forbidden" = CRITICAL, "restricted" = HIGH)
+#   C-03 SBOM via REST API   -> Trivy CycloneDX SBOM
+# Test-only change: C-03 also runs on pull requests, so the test can see it.
+name: SCA Gate Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KEV_URL: https://raw.githubusercontent.com/cisagov/kev-data/3234e71c4b9d034535d712cf8de6e718bfdea1d8/known_exploited_vulnerabilities.json
+
+jobs:
+  sca-scan:
+    name: "SCA Scan (OSV-Scanner + Trivy)"
+    runs-on: ubuntu-latest
+    outputs:
+      kev: ${{ steps.kev.outcome }}
+      license: ${{ steps.license.outcome }}
+      sbom: ${{ steps.sbom.outputs.status || 'missing' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # C-01: every dependency, direct and transitive, from the lockfiles
+      - uses: google/osv-scanner-action/osv-scanner-action@v2.7.1   # pin to the tag's full commit SHA
+        continue-on-error: true          # osv-scanner fails on any CVE; the next step decides
+        with:
+          scan-args: |-
+            --recursive
+            --format=json
+            --output-file=osv.json
+            ./
+      - name: "C-01: fail on a CVE in CISA KEV"
+        id: kev
+        continue-on-error: true          # the gate decides
+        run: |
+          curl -sSfL "$KEV_URL" -o kev.json
+          jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
+            | [.results[]?.packages[]? | .package as $p | .vulnerabilities[]?
+               | ([.id] + (.aliases // [])) as $ids | select(any($ids[]; IN($k[])))
+               | "\($p.name) \($p.version) \(.id) \($ids | map(select(startswith("CVE-"))) | join(","))"] | unique[]' osv.json | tee kev-hits.txt
+          [ ! -s kev-hits.txt ]
+
+      - uses: aquasecurity/setup-trivy@v0.3.1
+      - name: "C-02: fail on a Restrictive license"
+        id: license
+        continue-on-error: true          # the gate decides
+        run: |
+          trivy fs --scanners license --severity HIGH,CRITICAL --format json --output license.json .
+          jq -r '.Results[]?.Licenses[]? | "\(.Severity) \(.Name) \(.PkgName // .FilePath)"' license.json | tee license-hits.txt
+          [ ! -s license-hits.txt ]
+
+      - name: "C-03: CycloneDX SBOM"
+        id: sbom
+        run: |
+          trivy fs --format cyclonedx --output sbom.cdx.json .
+          if [ -s sbom.cdx.json ] && jq -e '(.components // []) | length > 0' sbom.cdx.json > /dev/null; then
+            echo "status=generated" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=missing" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.sbom.outputs.status == 'generated'
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.cdx.json
+
+  # Final Gate: KEV CVE, Restrictive license, missing SBOM or failed scan -> FAIL
+  sca-gate-summary:
+    name: "SCA Gate Summary"
+    needs: [sca-scan]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check Gate Results
+        env:
+          JOB: ${{ needs.sca-scan.result }}
+          KEV: ${{ needs.sca-scan.outputs.kev }}
+          LICENSE: ${{ needs.sca-scan.outputs.license }}
+          SBOM: ${{ needs.sca-scan.outputs.sbom }}
+        run: |
+          echo "KEV: $KEV | License: $LICENSE | SBOM: $SBOM"
+          if [ "$JOB" != "success" ] || [ "$KEV" != "success" ] || [ "$LICENSE" != "success" ] || [ "$SBOM" != "generated" ]; then
+            echo "SCA Gate: FAILED"
+            exit 1
+          fi
+          echo "SCA Gate: PASSED"
