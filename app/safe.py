@@ -19,7 +19,7 @@ def doc():
     path = FILES.get(request.args.get("name", ""))
     if path is None:
         abort(404)
-    with open(path) as f:
+    with open(path) as f:  # nosemgrep -- reviewed 2026-12-17: path comes from the FILES allowlist, not from the request
         return f.read()
 
 
@@ -27,4 +27,4 @@ def doc():
 def user():
     conn = sqlite3.connect("app.db")
     row = conn.execute("SELECT name FROM users WHERE id = ?", (request.args.get("id"),)).fetchone()
-    return "<p>" + str(escape(row[0] if row else "")) + "</p>"
+    return "<p>" + str(escape(row[0] if row else "")) + "</p>"  # nosemgrep -- reviewed 2026-12-17: output is HTML-escaped
