@@ -174,7 +174,8 @@ jobs:
             n=$(jq length evidence/c02-hits.json); if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi
             {
               echo "### C-02 Image runs as root: $res"
-              echo "Scope: $SCOPE. Dockerfiles scanned: $(wc -l < scanned.txt)$(sed 's/.*/`&`/' scanned.txt | paste -sd, - | sed 's/^./ (&/; s/$/)/; s/,/, /g')."
+              list=$(sed 's/.*/`&`/' scanned.txt | paste -sd, - | sed 's/,/, /g')
+              echo "Scope: $SCOPE. Dockerfiles scanned: $(wc -l < scanned.txt)${list:+ ($list)}."
               [ "$n" = 0 ] && echo "No findings."
               jq -r '.[] | "#### \(.ID) · `\(.Target)` · \(.Title)\n\(.Message)"' evidence/c02-hits.json
               if [ "$n" -gt 0 ]; then
