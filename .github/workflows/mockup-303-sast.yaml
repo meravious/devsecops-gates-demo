@@ -2,6 +2,12 @@
 # CHANGE: SonarQube (commercial server) and CodeQL (needs GitHub Code Security on a private repo) are
 #         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-05, which is
 #         the block rule's own wording ("a finding tagged CWE-78" and so on). No Maven, no Java.
+# Fixes after the 2026-12-17 runs:
+#   - local rules in .github/semgrep/ add the Node child_process sink the registry packs missed
+#   - reviewed false positives are marked "# nosemgrep" in the code; the report lists every such mark,
+#     so a reviewer sees each one (protect them with CODEOWNERS in a real repo)
+#   - C-04 (CWE-77): Semgrep tags shell injection as CWE-78, so the report shows CWE-78 under C-01/C-04
+#   - a findings report on the run's Summary page
 name: SAST Gate Pipeline
 
 on:
@@ -29,7 +35,8 @@ jobs:
       - name: Scan with Semgrep CE
         run: |
           semgrep scan --metrics=off --json --output semgrep.json \
-            --config p/python --config p/javascript --config p/owasp-top-ten .
+            --config p/python --config p/javascript --config p/owasp-top-ten \
+            --config .github/semgrep/ .
       - name: Count C-01 to C-05 findings
         id: count
         run: |
@@ -37,8 +44,37 @@ jobs:
                   | test("^CWE-(78|22|89|77|79):")] | any)
                  | "\(.check_id) \(.path):\(.start.line) \(.extra.metadata.cwe | if type == "string" then . else join(" | ") end)"' semgrep.json
           echo "errors: $(jq '.errors | length' semgrep.json)"
+          jq -r '.errors[]? | "error: \(.type // "-") \(.path // "-"): \(.message // "-" | .[0:200])"' semgrep.json
           echo "found=$(jq '[.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
                   | test("^CWE-(78|22|89|77|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
+
+      # Report: counted findings, scan errors and every nosemgrep mark, on the run's Summary page
+      - name: "Report: findings"
+        if: always()
+        run: |
+          {
+            echo "## #303 SAST gate: ${{ steps.count.outputs.found || 'no' }} finding(s) counted"
+            echo
+            echo "| Control | CWE | Rule | File:line |"
+            echo "|---|---|---|---|"
+            jq -r '.results[]
+              | [.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
+                 | capture("^CWE-(?<n>78|22|89|77|79):") | .n] as $ids
+              | select($ids | length > 0)
+              | ($ids | unique | map(. as $k | {"78":"C-01/C-04","22":"C-02","89":"C-03","77":"C-04","79":"C-05"} | .[$k]) | unique | join(", ")) as $c
+              | "| \($c) | CWE-\($ids | unique | join(", CWE-")) | \(.check_id | split(".") | last) | \(.path):\(.start.line) |"' semgrep.json || echo "| - | - | semgrep.json missing | - |"
+            echo
+            echo "### Scan errors: $(jq '.errors | length' semgrep.json 2>/dev/null || echo unknown)"
+            jq -r '.errors[]? | "- \(.type // "-") \(.path // "-"): \(.message // "-" | .[0:200])"' semgrep.json || true
+            echo
+            echo "### nosemgrep marks (reviewed false positives; each needs a reviewer)"
+            if grep -rn --include=*.py --include=*.js --include=*.ts "nosemgrep" . > nosem.txt; then
+              sed 's/^/- /' nosem.txt
+            else
+              echo "- none"
+            fi
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Final Gate: any finding -> FAIL
   sast-gate-summary:
@@ -51,6 +87,8 @@ jobs:
         run: |
           if [ "${{ needs.semgrep-scan.result }}" != "success" ] || [ "${{ needs.semgrep-scan.outputs.found }}" != "0" ]; then
             echo "SAST Gate: FAILED"
+            echo "### SAST Gate: FAILED (scan job: ${{ needs.semgrep-scan.result }}, found: ${{ needs.semgrep-scan.outputs.found }})" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "SAST Gate: PASSED"
+          echo "### SAST Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"

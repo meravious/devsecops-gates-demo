@@ -1,7 +1,9 @@
 # IaC security gate for #205 (mock-up)
 # Copied from Confluence #205 section 2.4. Test-only change: one "Test harness" step that prints
-# which check IDs matched, so the run log shows which controls fired. One fix after the 2026-12-17 runs:
-# the Trivy ID compare (see FIX below).
+# which check IDs matched, so the run log shows which controls fired. Fixes after the 2026-12-17 runs:
+#   - the Trivy ID compare (see FIX below)
+#   - I-01 also checks inline IAM policies (CKV_AWS_62); I-02 adds the network ACL checks (CKV_AWS_229 to 232)
+#   - a findings report on the run's Summary page
 name: IaC Security Gate
 
 on:
@@ -30,10 +32,13 @@ jobs:
       - name: Count I-01 to I-04 findings
         id: count
         run: |
-          # I-01: CKV_AWS_1 (IAM policy with "*:*")
-          # I-02: CKV_AWS_24 (SSH), CKV_AWS_25 (RDP); add the network ACL check
+          # I-01: CKV_AWS_1 (IAM policy document with "*:*"), CKV_AWS_62 (inline aws_iam_policy JSON with "*:*")
+          #   FIX (run 49975363098): the inline policy in bad.tf was not caught by CKV_AWS_1 alone.
+          # I-02: CKV_AWS_24 (SSH), CKV_AWS_25 (RDP) on security groups;
+          #   network ACLs open to the internet: CKV_AWS_229 (21), CKV_AWS_230 (20), CKV_AWS_231 (3389), CKV_AWS_232 (22)
+          #   FIX (run 49975363098): the NACL rule with RDP open to ::/0 passed (the NACL check was a TODO).
           checkov -d . --framework terraform,cloudformation \
-            --check CKV_AWS_1,CKV_AWS_24,CKV_AWS_25 \
+            --check CKV_AWS_1,CKV_AWS_62,CKV_AWS_24,CKV_AWS_25,CKV_AWS_229,CKV_AWS_230,CKV_AWS_231,CKV_AWS_232 \
             --output json --soft-fail > checkov.json
           # I-03: KSV017, KSV103, KSV009, KSV010, KSV008, KSV023, KSV022 (Pod Security Standards Baseline)
           # I-04: KSV111 (cluster-admin binding), KSV044 (wildcard verbs and resources)
@@ -58,6 +63,26 @@ jobs:
           jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \($t)"' trivy.json | sort -u || true
           echo "== found=${{ steps.count.outputs.found }}"
 
+      # Report: the findings the gate counts, as a table on the run's Summary page
+      - name: "Report: findings"
+        if: always()
+        run: |
+          {
+            echo "## #205 IaC gate: ${{ steps.count.outputs.found || 'no' }} finding(s) counted"
+            echo
+            echo "| Control | Tool | Check | File | Resource or title |"
+            echo "|---|---|---|---|---|"
+            jq -r '[.. | objects | .failed_checks? // empty | .[]] | .[]
+              | (if (.check_id | IN("CKV_AWS_1","CKV_AWS_62")) then "I-01" else "I-02" end) as $c
+              | "| \($c) | Checkov | \(.check_id) | \(.file_path) | \(.resource) |"' checkov.json || echo "| - | Checkov | checkov.json missing | - | - |"
+            jq -r 'def n: gsub("^AVD-|-"; "") | sub("^KSV0*"; "KSV");
+              .Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
+              | select(.ID | n | IN(("KSV017","KSV103","KSV009","KSV010","KSV008","KSV023","KSV022","KSV111","KSV044") | n))
+              | (if (.ID | n | IN(("KSV111","KSV044") | n)) then "I-04" else "I-03" end) as $c
+              | "| \($c) | Trivy | \(.ID) | \($t) | \(.Title) |"' trivy.json || echo "| - | Trivy | trivy.json missing | - | - |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Final Gate: any finding -> FAIL
   iac-gate-summary:
     name: "IaC Gate Summary"
@@ -69,6 +94,8 @@ jobs:
         run: |
           if [ "${{ needs.iac-scan.result }}" != "success" ] || [ "${{ needs.iac-scan.outputs.found }}" != "0" ]; then
             echo "IaC Gate: FAILED"
+            echo "### IaC Gate: FAILED (scan job: ${{ needs.iac-scan.result }}, found: ${{ needs.iac-scan.outputs.found }})" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "IaC Gate: PASSED"
+          echo "### IaC Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
