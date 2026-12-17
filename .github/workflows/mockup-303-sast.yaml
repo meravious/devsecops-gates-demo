@@ -8,6 +8,9 @@
 #     so a reviewer sees each one (protect them with CODEOWNERS in a real repo)
 #   - C-04 (CWE-77): Semgrep tags shell injection as CWE-78, so the report shows CWE-78 under C-01/C-04
 #   - a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence
+# CHANGE (owner, 2026-12-17): the gate counts only findings this PR or push adds. Semgrep runs with
+#   --baseline-commit, so a finding that is already on main is not reported again. #221 SCA is the one
+#   gate that scans the whole codebase.
 name: SAST Gate Pipeline
 
 on:
@@ -28,15 +31,43 @@ jobs:
       found: ${{ steps.count.outputs.found }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0               # Semgrep needs the base commit for --baseline-commit
+          persist-credentials: false
+      # Scope: what this PR or push adds. A PR run checks out the merge commit, whose first parent is main;
+      # a push compares with the commit before the push. No base (manual run, new branch): whole tree.
+      # The file list stays outside the checkout: --baseline-commit needs a clean work tree.
+      - name: "Scope: this PR's or push's own changes"
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          if [ -n "$base" ]; then
+            git diff --name-only --diff-filter=d "$base" HEAD > "$RUNNER_TEMP/changed.txt"; scope="findings added since ${base:0:7}"
+          else
+            git ls-files > "$RUNNER_TEMP/changed.txt"; scope="whole tree (no base commit)"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope; $(wc -l < "$RUNNER_TEMP/changed.txt") changed file(s)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install semgrep   # pin to a version before production use
       - name: Scan with Semgrep CE
+        env:
+          BASE: ${{ steps.scope.outputs.base }}
         run: |
-          semgrep scan --metrics=off --json --output semgrep.json \
+          semgrep scan --metrics=off --json --output "$RUNNER_TEMP/semgrep.json" \
             --config p/python --config p/javascript --config p/owasp-top-ten \
-            --config .github/semgrep/ .
+            --config .github/semgrep/ ${BASE:+--baseline-commit "$BASE"} .
+          mv "$RUNNER_TEMP/semgrep.json" semgrep.json
       - name: Count C-01 to C-05 findings
         id: count
         run: |
@@ -56,6 +87,7 @@ jobs:
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FOUND: ${{ steps.count.outputs.found }}
+          SCOPE: ${{ steps.scope.outputs.scope }}
         run: |
           set +e
           if [ -s semgrep.json ]; then
@@ -88,6 +120,8 @@ jobs:
             echo "## #303 SAST gate: $gate"
             echo "Run: $RUN_URL · Evidence: artifact \`evidence-303\` (semgrep.json, this report)"
             echo
+            echo "Scope: $SCOPE. A finding already on main is not reported again unless this change adds it."
+            echo
             echo "| Control | Rule | Result | Findings |"
             echo "|---|---|---|---|"
             echo "| C-01 | OS command injection (CWE-78) | **$(res "$n1")** | $n1 |"
@@ -105,9 +139,10 @@ jobs:
             echo "Semgrep tags command injection CWE-78, so C-04 has the same findings as C-01 above ($n4)."
             echo
             section C-05 "Cross-site scripting (CWE-79)" '^79$'
-            echo "### Reviewed false positives (nosemgrep marks; each needs a reviewer)"
-            if grep -rn --include=*.py --include=*.js --include=*.ts "nosemgrep" . > nosem.txt; then
-              sed -E 's/^([^:]+):([0-9]+):[[:space:]]*/- `\1:\2` /' nosem.txt
+            echo "### Reviewed false positives (nosemgrep marks in the changed files; each needs a reviewer)"
+            grep -E '\.(py|js|ts)$' "$RUNNER_TEMP/changed.txt" 2>/dev/null | while read -r f; do grep -Hn "nosemgrep" "$f"; done > "$RUNNER_TEMP/nosem.txt"
+            if [ -s "$RUNNER_TEMP/nosem.txt" ]; then
+              sed -E 's/^([^:]+):([0-9]+):[[:space:]]*/- `\1:\2` /' "$RUNNER_TEMP/nosem.txt"
             else
               echo "- none"
             fi

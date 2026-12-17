@@ -5,6 +5,10 @@
 #             (cisa.gov often refuses GitHub-hosted runner IPs).
 #   CHANGE 3 (2026-12-17): a report on the run's Summary page: each control PASS or FAIL, its findings and
 #             the evidence; raw scanner output in the evidence-211-* artifacts.
+#   CHANGE 4 (owner, 2026-12-17): the gate checks only what this PR or push adds.
+#             C-01 builds the image twice, from this change and from its base commit (main), and fails only on
+#             KEV CVEs that main's image does not already have. C-02 scans only the Dockerfiles this change
+#             touches. #221 SCA is the one gate that scans the whole codebase.
 name: Container Scanning Gate
 
 on:
@@ -28,41 +32,85 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t app:${{ github.sha }} .
-      - uses: aquasecurity/setup-trivy@v0.3.1
-      - name: Fail on CVEs in CISA KEV
+        with:
+          fetch-depth: 0               # the base image is built from the base commit
+          persist-credentials: false
+      # Base: a PR run checks out the merge commit, whose first parent is main; a push compares with the
+      # commit before the push. No base (manual run, new branch): every KEV CVE in the image counts.
+      - name: "Build this change's image and the base image"
+        id: build
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          trivy image --scanners vuln --ignorefile "$BASELINE" --format json --output image.json app:${{ github.sha }}
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          docker build -t app:${{ github.sha }} .
+          scope="whole image (no base commit)"
+          if [ -n "$base" ]; then
+            git worktree add -q "$RUNNER_TEMP/base" "$base"
+            if [ -f "$RUNNER_TEMP/base/Dockerfile" ] && docker build -t app:base "$RUNNER_TEMP/base"; then
+              scope="KEV CVEs not in the image built from ${base:0:7}"
+            else
+              base=""; scope="whole image (base commit has no buildable Dockerfile)"
+            fi
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope"
+      - uses: aquasecurity/setup-trivy@v0.3.1
+      - name: Fail on CVEs in CISA KEV that this change adds
+        env:
+          BASE: ${{ steps.build.outputs.base }}
+        run: |
           curl -sSfL "$KEV_URL" -o kev.json
-          found=$(jq -n --slurpfile kev kev.json --slurpfile img image.json '
-            ($kev[0].vulnerabilities | map(.cveID)) as $k
-            | [$img[0].Results[]?.Vulnerabilities[]?.VulnerabilityID | select(IN($k[]))] | unique | length')
-          echo "KEV CVEs found: $found"
-          jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
-            | [.Results[]?.Vulnerabilities[]? | select(.VulnerabilityID | IN($k[])) | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion)"] | unique[]' image.json
-          [ "$found" = "0" ]
-      # Report section for C-01: each KEV CVE with where it sits in the image and its KEV entry
+          trivy image --scanners vuln --ignorefile "$BASELINE" --format json --output image.json app:${{ github.sha }}
+          if [ -n "$BASE" ]; then
+            trivy image --scanners vuln --ignorefile "$BASELINE" --format json --output base-image.json app:base
+          else
+            echo '{"Results":[]}' > base-image.json
+          fi
+          # A KEV hit is CVE + package + version + path in the image; "new" = in this image, not in the base image
+          kevhits() { jq --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
+            | [.Results[]? | .Target as $t | .Vulnerabilities[]? | select(.VulnerabilityID | IN($k[]))
+               | . + {Target: $t, key: "\(.VulnerabilityID)|\(.PkgName)|\(.InstalledVersion)|\(.PkgPath // $t)"}]
+            | unique_by(.key)' "$1"; }
+          kevhits image.json > kev-all.json
+          kevhits base-image.json > kev-base.json
+          jq --slurpfile b kev-base.json '[.[] | select(.key | IN($b[0][].key) | not)]' kev-all.json > kev-new.json
+          echo "KEV CVEs in this image: $(jq length kev-all.json); in the base image: $(jq length kev-base.json); new: $(jq length kev-new.json)"
+          jq -r '.[] | "new: \(.VulnerabilityID) \(.PkgName) \(.InstalledVersion)"' kev-new.json
+          [ "$(jq length kev-new.json)" = "0" ]
+      # Report section for C-01: each new KEV CVE with where it sits in the image and its KEV entry
       - name: "Report: C-01 findings and evidence"
         if: always()
+        env:
+          SCOPE: ${{ steps.build.outputs.scope }}
         run: |
           set +e
           mkdir -p evidence
-          if [ -s image.json ] && [ -s kev.json ]; then
-            jq --slurpfile img image.json '[.vulnerabilities[] as $v | $img[0].Results[]? | .Target as $t | .Vulnerabilities[]?
-              | select(.VulnerabilityID == $v.cveID) | . + {Target: $t, kev: $v}] | unique_by(.VulnerabilityID + .PkgName + (.PkgPath // ""))' kev.json > evidence/c01-hits.json
+          if [ -s kev-new.json ] && [ -s kev.json ]; then
+            jq --slurpfile kev kev.json '($kev[0].vulnerabilities | map({key: .cveID, value: .}) | from_entries) as $k
+              | map(. + {kev: $k[.VulnerabilityID]})' kev-new.json > evidence/c01-hits.json
             n=$(jq length evidence/c01-hits.json); if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi
             {
               echo "### C-01 Image has a CVE in CISA KEV: $res"
-              [ "$n" = 0 ] && echo "No findings."
+              echo "Scope: $SCOPE."
+              [ "$n" = 0 ] && echo "No new findings."
               jq -r '.[] | "#### \(.VulnerabilityID) · \(.PkgName) \(.InstalledVersion) · fixed in \(.FixedVersion // "no fix")\n- Where in the image: `\(.PkgPath // .Target)`\n- Severity: \(.Severity)\n- CISA KEV: added \(.kev.dateAdded), \"\(.kev.vulnerabilityName)\", known ransomware use: \(.kev.knownRansomwareCampaignUse)\n- Trivy: \(.Title // "-")"' evidence/c01-hits.json
               echo
+              echo "Already in the base image, not counted: $(jq -r 'if length == 0 then "none" else map("\(.VulnerabilityID) (\(.PkgName) \(.InstalledVersion))") | unique | join(", ") end' kev-base.json)"
+              echo
             } > evidence/c01.md
-            cp image.json evidence/
+            cp image.json base-image.json kev-new.json kev-base.json evidence/
           else
             n="-"; res="ERROR (scanner output missing)"
             echo "### C-01 Image has a CVE in CISA KEV: $res" > evidence/c01.md
           fi
-          echo "| C-01 | Image has a CVE in CISA KEV | **$res** | $n |" > evidence/c01.row
+          echo "| C-01 | Image has a CVE in CISA KEV (new in this change) | **$res** | $n |" > evidence/c01.row
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -75,10 +123,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0               # the scope step diffs against the base commit
+          persist-credentials: false
+      - name: "Scope: Dockerfiles this PR or push changes"
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          if [ -n "$base" ]; then
+            git diff --name-only --diff-filter=d "$base" HEAD > changed.txt; scope="Dockerfiles changed since ${base:0:7}"
+          else
+            git ls-files > changed.txt; scope="every Dockerfile (no base commit)"
+          fi
+          mkdir -p scope
+          grep -E '(^|/)(Dockerfile[^/]*|[^/]+\.[Dd]ockerfile|Containerfile)$' changed.txt | while read -r f; do
+            mkdir -p "scope/$(dirname "$f")"; cp "$f" "scope/$f"
+          done
+          (cd scope && find . -type f | sed 's|^\./||' | sort) > scanned.txt
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope. Dockerfiles scanned: $(wc -l < scanned.txt)"
+          cat scanned.txt
       - uses: aquasecurity/setup-trivy@v0.3.1
       - name: Fail on images that run as root
         run: |
-          trivy config --misconfig-scanners dockerfile --ignorefile "$BASELINE" --format json --output config.json .
+          (cd scope && trivy config --misconfig-scanners dockerfile --ignorefile "$GITHUB_WORKSPACE/$BASELINE" \
+            --format json --output "$GITHUB_WORKSPACE/config.json" .)
           found=$(jq '[.Results[]?.Misconfigurations[]? | select(.Status == "FAIL")
             | select((.AVDID // .ID) | test("DS-?0*2$"))] | length' config.json)
           echo "Root-user findings: $found"
@@ -87,6 +163,8 @@ jobs:
       # Report section for C-02: the root-user finding, with the Dockerfile's USER lines as evidence
       - name: "Report: C-02 findings and evidence"
         if: always()
+        env:
+          SCOPE: ${{ steps.scope.outputs.scope }}
         run: |
           set +e
           mkdir -p evidence
@@ -96,6 +174,7 @@ jobs:
             n=$(jq length evidence/c02-hits.json); if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi
             {
               echo "### C-02 Image runs as root: $res"
+              echo "Scope: $SCOPE. Dockerfiles scanned: $(wc -l < scanned.txt)$(sed 's/.*/`&`/' scanned.txt | paste -sd, - | sed 's/^./ (&/; s/$/)/; s/,/, /g')."
               [ "$n" = 0 ] && echo "No findings."
               jq -r '.[] | "#### \(.ID) · `\(.Target)` · \(.Title)\n\(.Message)"' evidence/c02-hits.json
               if [ "$n" -gt 0 ]; then
@@ -111,12 +190,12 @@ jobs:
               echo "Other Dockerfile findings (do not block): $(jq -r '[.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") | select(((.AVDID // .ID) | test("DS-?0*2$")) | not) | "\(.ID) \(.Title)"] | if length == 0 then "none" else join("; ") end' config.json)"
               echo
             } > evidence/c02.md
-            cp config.json evidence/
+            cp config.json scanned.txt evidence/
           else
             n="-"; res="ERROR (scanner output missing)"
             echo "### C-02 Image runs as root: $res" > evidence/c02.md
           fi
-          echo "| C-02 | Image runs as root | **$res** | $n |" > evidence/c02.row
+          echo "| C-02 | Image runs as root (changed Dockerfiles) | **$res** | $n |" > evidence/c02.row
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -145,7 +224,9 @@ jobs:
           if [ "$C01_JOB" != "success" ] || [ "$C02_JOB" != "success" ]; then gate=FAILED; else gate=PASSED; fi
           {
             echo "## #211 Container gate: $gate"
-            echo "Run: $RUN_URL · Evidence: artifacts \`evidence-211-c01\` (image.json, KEV hits) and \`evidence-211-c02\` (config.json)"
+            echo "Run: $RUN_URL · Evidence: artifacts \`evidence-211-c01\` (image.json, base-image.json, KEV hits) and \`evidence-211-c02\` (config.json, scanned.txt)"
+            echo
+            echo "Scope: what this PR or push adds. Findings already on main are listed but not counted."
             echo
             echo "| Control | Rule | Result | Findings |"
             echo "|---|---|---|---|"

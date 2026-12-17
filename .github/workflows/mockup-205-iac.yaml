@@ -4,6 +4,8 @@
 #   - the Trivy ID compare (see FIX below)
 #   - I-01 also checks inline IAM policies (CKV_AWS_62); I-02 adds the network ACL checks (CKV_AWS_229 to 232)
 #   - a findings report on the run's Summary page
+# CHANGE (owner, 2026-12-17): the gate scans only the IaC files this PR or push changes. IaC already on main
+#   is not scanned again unless a change touches it. #221 SCA is the one gate that scans the whole codebase.
 name: IaC Security Gate
 
 on:
@@ -25,6 +27,40 @@ jobs:
       found: ${{ steps.count.outputs.found }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0               # the scope step diffs against the base commit
+          persist-credentials: false
+      # Scope: the files this PR or push changes. A PR run checks out the merge commit, whose first parent is
+      # main; a push compares with the commit before the push. No base (manual run, new branch): whole tree.
+      - name: "Scope: this PR's or push's own changes"
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          if [ -n "$base" ]; then
+            git diff --name-only --diff-filter=d "$base" HEAD > changed.txt; scope="files changed since ${base:0:7}"
+          else
+            git ls-files > changed.txt; scope="whole tree (no base commit)"
+          fi
+          # IaC files only (workflow files are not IaC). A changed file inside a Helm chart brings the whole chart.
+          mkdir -p scope
+          grep -E '\.(tf|tf\.json|ya?ml|json|tpl)$' changed.txt | grep -v '^\.github/' | while read -r f; do
+            d=$(dirname "$f"); chart=""
+            while [ "$d" != . ] && [ "$d" != / ]; do [ -f "$d/Chart.yaml" ] && chart="$d"; d=$(dirname "$d"); done
+            if [ -n "$chart" ]; then mkdir -p "scope/$chart"; cp -r "$chart/." "scope/$chart/"
+            else mkdir -p "scope/$(dirname "$f")"; cp "$f" "scope/$f"; fi
+          done
+          (cd scope && find . -type f | sed 's|^\./||' | sort) > scanned.txt
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "files=$(wc -l < scanned.txt)" >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope. IaC files scanned: $(wc -l < scanned.txt)"
+          cat scanned.txt
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -37,13 +73,16 @@ jobs:
           # I-02: CKV_AWS_24 (SSH), CKV_AWS_25 (RDP) on security groups;
           #   network ACLs open to the internet: CKV_AWS_229 (21), CKV_AWS_230 (20), CKV_AWS_231 (3389), CKV_AWS_232 (22)
           #   FIX (run 49975363098): the NACL rule with RDP open to ::/0 passed (the NACL check was a TODO).
-          checkov -d . --framework terraform,cloudformation \
+          if [ ! -s scanned.txt ]; then   # this change touches no IaC file: nothing to scan, nothing found
+            echo '[]' > checkov.json; echo '{"Results":[]}' > trivy.json; echo "found=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          checkov -d scope --framework terraform,cloudformation \
             --check CKV_AWS_1,CKV_AWS_62,CKV_AWS_24,CKV_AWS_25,CKV_AWS_229,CKV_AWS_230,CKV_AWS_231,CKV_AWS_232 \
             --output json --soft-fail > checkov.json
           # I-03: KSV017, KSV103, KSV009, KSV010, KSV008, KSV023, KSV022 (Pod Security Standards Baseline)
           # I-04: KSV111 (cluster-admin binding), KSV044 (wildcard verbs and resources)
-          docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:latest \
-            config --misconfig-scanners kubernetes,helm --format json --output trivy.json .
+          docker run --rm -v "$PWD:/src" -w /src/scope aquasec/trivy:latest \
+            config --misconfig-scanners kubernetes,helm --format json --output /src/trivy.json .
           iac=$(jq '[.. | objects | .failed_checks? // empty | .[]] | length' checkov.json)
           # FIX (run 49975363098): Trivy prints IDs as KSV-0017, so "KSV017" never matched and I-03/I-04 counted 0.
           # n() drops "AVD-", dashes and leading zeros, so KSV017, KSV-0017 and AVD-KSV-0017 all compare equal.
@@ -70,6 +109,8 @@ jobs:
         if: always()
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCOPE: ${{ steps.scope.outputs.scope }}
+          FILES: ${{ steps.scope.outputs.files }}
         run: |
           set +e
           : > table.md; : > details.md; total=0; error=0
@@ -100,7 +141,11 @@ jobs:
           if [ "$total" -gt 0 ] || [ "$error" = 1 ]; then gate=FAILED; else gate=PASSED; fi
           {
             echo "## #205 IaC gate: $gate"
-            echo "Run: $RUN_URL · Evidence: artifact \`evidence-205\` (checkov.json, trivy.json, this report)"
+            echo "Run: $RUN_URL · Evidence: artifact \`evidence-205\` (checkov.json, trivy.json, scanned.txt, this report)"
+            echo
+            echo "Scope: $SCOPE. IaC files scanned: ${FILES:-0}."
+            sed 's/.*/- `&`/' scanned.txt 2>/dev/null
+            echo "IaC already on main is not scanned again unless this change touches it."
             echo
             echo "| Control | Rule | Result | Findings |"
             echo "|---|---|---|---|"
@@ -117,6 +162,7 @@ jobs:
           path: |
             checkov.json
             trivy.json
+            scanned.txt
             report.md
 
   # Final Gate: any finding -> FAIL

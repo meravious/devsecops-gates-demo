@@ -1,0 +1,25 @@
+# Test fixture for the #205 mock-up, added in PR #8's own commit: should FAIL (I-03, I-04). Never applied.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pr-change-pod
+spec:
+  hostNetwork: true
+  containers:
+    - name: app
+      image: nginx:1.27
+      securityContext:
+        privileged: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pr-change-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: default
