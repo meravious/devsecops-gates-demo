@@ -1,5 +1,6 @@
 # Gitleaks config for the #301 mock-up test: C-01 to C-03 rules only.
 # Regexes copied from the Gitleaks default rules of the same IDs.
+# C-03 "Source code credentials (write)" covers the GitHub PAT (classic) and the npm access token.
 title = "#301 Secrets gate: C-01 to C-03"
 
 # C-01: private cryptographic key
@@ -29,3 +30,11 @@ id = "github-pat"
 description = "C-03 GitHub PAT (classic)"
 regex = '''ghp_[0-9a-zA-Z]{36}'''
 keywords = ["ghp_"]
+
+# C-03: npm access token (publish rights on the package registry)
+[[rules]]
+id = "npm-access-token"
+description = "C-03 npm access token"
+regex = '''(?i)\b(npm_[a-z0-9]{36})(?:[\x60'"\s;]|\\[nr]|$)'''
+entropy = 2
+keywords = ["npm_"]
