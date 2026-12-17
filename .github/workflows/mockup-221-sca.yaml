@@ -116,9 +116,10 @@ jobs:
             jq -r '.[] | "#### \(.cve) · \(.pkg) \(.version) (\(.ecosystem))\n- Lockfile: `\(.lockfile)`\n- Advisory: \(.advisory): \(.summary)\n- CISA KEV: added \(.kev.dateAdded), \"\(.kev.vulnerabilityName)\", known ransomware use: \(.kev.knownRansomwareCampaignUse)"' c01-hits.json 2>/dev/null
             jq -r '.[] | "\(.lockfile)\t\(.pkg)\t\(.version)"' c01-hits.json 2>/dev/null | sort -u | while IFS=$'\t' read -r f p v; do
               echo "Evidence, \`$p\` in \`$f\`:"
-              echo '```json'
-              grep -n -F "\"$p\"" "$f" | head -n 3
-              grep -n -F "\"$v\"" "$f" | head -n 3
+              echo '```'
+              out=$(grep -n -F "$p" "$f" | grep -F "$v" | head -n 3)   # a line with name and version (gradle, requirements)
+              [ -n "$out" ] || out=$(grep -n -F -A 3 "$p" "$f" | head -n 4)   # else the name and the lines after it (package-lock)
+              echo "$out"
               echo '```'
             done
             echo
@@ -136,7 +137,7 @@ jobs:
             echo "### C-03 CycloneDX SBOM: $r3"
             if [ "$SBOM" = generated ]; then
               echo "- File: \`sbom.cdx.json\`, CycloneDX $(jq -r '.specVersion' sbom.cdx.json), $comps components, artifact \`sbom-${GITHUB_SHA}\`"
-              echo "- Components: $(jq -r '[.components[]? | "\(.name)@\(.version)"] | .[:10] | join(", ")' sbom.cdx.json)"
+              echo "- Components: $(jq -r '[.components[]? | select(.version != null) | "\(.name)@\(.version)"] | .[:10] | join(", ")' sbom.cdx.json)"
             else
               echo "- No SBOM with components was produced."
             fi

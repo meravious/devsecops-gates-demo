@@ -55,13 +55,15 @@ jobs:
         if: always()
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FOUND: ${{ steps.count.outputs.found }}
         run: |
           set +e
           if [ -s semgrep.json ]; then
             jq '[.results[] | . as $r
               | [.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[] | capture("^CWE-(?<n>[0-9]+):") | .n] as $cwe
               | {rule: (.check_id | split(".") | last), path, line: .start.line, end: .end.line, cwe: $cwe,
-                 msg: (.extra.message | gsub("\\s+"; " ") | .[0:240])}]' semgrep.json > hits.json
+                 msg: (.extra.message | gsub("\\s+"; " ") | if length > 240 then .[0:237] + "..." else . end)}]
+              | unique_by(.rule + .path + (.line | tostring)) | sort_by(.path, .line)' semgrep.json > hits.json
           fi
           count() { jq --arg re "$1" '[.[] | select(any(.cwe[]; test($re)))] | length' hits.json 2>/dev/null || echo "-"; }
           res() { if [ "$1" = "-" ]; then echo "ERROR (semgrep.json missing)"; elif [ "$1" -gt 0 ]; then echo FAIL; else echo PASS; fi; }
@@ -93,6 +95,8 @@ jobs:
             echo "| C-03 | SQL injection (CWE-89) | **$(res "$n3")** | $n3 |"
             echo "| C-04 | Command injection (CWE-77, or CWE-78 as Semgrep tags it) | **$(res "$n4")** | $n4 |"
             echo "| C-05 | Cross-site scripting (CWE-79) | **$(res "$n5")** | $n5 |"
+            echo
+            echo "Findings are unique rule + file:line (two rule packs can report the same line). The gate counts every raw result: found=${FOUND:-unknown}."
             echo
             section C-01 "OS command injection (CWE-78)" '^78$'
             section C-02 "Path traversal (CWE-22)" '^22$'
