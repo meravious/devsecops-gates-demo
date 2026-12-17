@@ -63,25 +63,61 @@ jobs:
           jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \($t)"' trivy.json | sort -u || true
           echo "== found=${{ steps.count.outputs.found }}"
 
-      # Report: the findings the gate counts, as a table on the run's Summary page
-      - name: "Report: findings"
+      # Report on the run's Summary page (also printed to this log): each control PASS or FAIL, then each
+      # control's findings with evidence (check, file:line, resource, the offending lines). Raw scanner output
+      # is in the evidence-205 artifact.
+      - name: "Report: controls, findings, evidence"
         if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          set +e
+          : > table.md; : > details.md; total=0; error=0
+          ck() { [ -s checkov.json ] || { echo null; return; }
+            jq --arg ids "$1" '[.. | objects | .failed_checks? // empty | .[] | select(.check_id as $c | ($ids | split(",") | index($c)))]' checkov.json; }
+          tv() { [ -s trivy.json ] || { echo null; return; }
+            jq --arg ids "$1" 'def n: gsub("^AVD-|-"; "") | sub("^KSV0*"; "KSV");
+              [.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
+               | select(.ID | n | IN($ids | split(",")[] | select(. != "") | n)) | . + {Target: $t}]' trivy.json; }
+          control() {  # id, rule, checkov ids, trivy ids
+            c=$(ck "$3"); t=$(tv "$4")
+            if [ "$c" = null ] || [ "$t" = null ]; then res="ERROR (scanner output missing)"; n="-"; error=1
+            else n=$(( $(jq length <<<"$c") + $(jq length <<<"$t") )); total=$((total + n))
+                 if [ "$n" -gt 0 ]; then res=FAIL; else res=PASS; fi; fi
+            echo "| $1 | $2 | **$res** | $n |" >> table.md
+            {
+              echo "### $1 $2: $res"
+              [ "$n" = 0 ] && echo "No findings."
+              [ "$c" != null ] && jq -r '.[] | "#### \(.check_id) · `\(.file_path | ltrimstr("/")):\(.file_line_range[0])-\(.file_line_range[1])` · \(.resource)\n\(.check_name)\n```hcl\n\(.code_block[:15] | map("\(.[0]) | \(.[1] | rtrimstr("\n"))") | join("\n"))\n```"' <<<"$c"
+              [ "$t" != null ] && jq -r '.[] | "#### \(.ID) · `\(.Target):\(.CauseMetadata.StartLine // "-")` · \(.Title)\n\(.Message)\n```yaml\n\((.CauseMetadata.Code.Lines // []) as $l | ($l | map(select(.IsCause))) as $k | (if ($k | length) > 0 then $k else $l end) | .[:12] | map("\(.Number) | \(.Content)") | join("\n"))\n```"' <<<"$t"
+              echo
+            } >> details.md
+          }
+          control I-01 'IAM policy grants "*" on "*"' CKV_AWS_1,CKV_AWS_62 ""
+          control I-02 "SSH or RDP open to the internet" CKV_AWS_24,CKV_AWS_25,CKV_AWS_229,CKV_AWS_230,CKV_AWS_231,CKV_AWS_232 ""
+          control I-03 "Pod breaks Pod Security Standards Baseline" "" KSV017,KSV103,KSV009,KSV010,KSV008,KSV023,KSV022
+          control I-04 "cluster-admin binding or wildcard RBAC" "" KSV111,KSV044
+          if [ "$total" -gt 0 ] || [ "$error" = 1 ]; then gate=FAILED; else gate=PASSED; fi
           {
-            echo "## #205 IaC gate: ${{ steps.count.outputs.found || 'no' }} finding(s) counted"
+            echo "## #205 IaC gate: $gate"
+            echo "Run: $RUN_URL · Evidence: artifact \`evidence-205\` (checkov.json, trivy.json, this report)"
             echo
-            echo "| Control | Tool | Check | File | Resource or title |"
-            echo "|---|---|---|---|---|"
-            jq -r '[.. | objects | .failed_checks? // empty | .[]] | .[]
-              | (if (.check_id | IN("CKV_AWS_1","CKV_AWS_62")) then "I-01" else "I-02" end) as $c
-              | "| \($c) | Checkov | \(.check_id) | \(.file_path) | \(.resource) |"' checkov.json || echo "| - | Checkov | checkov.json missing | - | - |"
-            jq -r 'def n: gsub("^AVD-|-"; "") | sub("^KSV0*"; "KSV");
-              .Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
-              | select(.ID | n | IN(("KSV017","KSV103","KSV009","KSV010","KSV008","KSV023","KSV022","KSV111","KSV044") | n))
-              | (if (.ID | n | IN(("KSV111","KSV044") | n)) then "I-04" else "I-03" end) as $c
-              | "| \($c) | Trivy | \(.ID) | \($t) | \(.Title) |"' trivy.json || echo "| - | Trivy | trivy.json missing | - | - |"
+            echo "| Control | Rule | Result | Findings |"
+            echo "|---|---|---|---|"
+            cat table.md
             echo
-          } >> "$GITHUB_STEP_SUMMARY"
+            cat details.md
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-205
+          path: |
+            checkov.json
+            trivy.json
+            report.md
 
   # Final Gate: any finding -> FAIL
   iac-gate-summary:
