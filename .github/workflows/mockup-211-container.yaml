@@ -3,6 +3,7 @@
 #   CHANGE 1: Black Duck job removed (commercial, no free tier). Trivy + KEV filter covers C-01.
 #   CHANGE 2: KEV feed read from a pinned cisagov/kev-data commit, not cisa.gov
 #             (cisa.gov often refuses GitHub-hosted runner IPs).
+#   CHANGE 3 (2026-12-17): each scan writes a findings report to the run's Summary page.
 name: Container Scanning Gate
 
 on:
@@ -38,6 +39,17 @@ jobs:
           echo "KEV CVEs found: $found"
           jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
             | [.Results[]?.Vulnerabilities[]? | select(.VulnerabilityID | IN($k[])) | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion)"] | unique[]' image.json
+          # Report: KEV CVEs in the image, as a table on the run's Summary page
+          {
+            echo "## #211 C-01: ${found:-unknown} CVE(s) in CISA KEV in the image"
+            echo
+            echo "| CVE | Package | Installed | Fixed in | Severity |"
+            echo "|---|---|---|---|---|"
+            jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
+              | [.Results[]?.Vulnerabilities[]? | select(.VulnerabilityID | IN($k[]))
+                 | "| \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "-") | \(.Severity) |"] | unique[]' image.json || true
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
           [ "$found" = "0" ]
 
   # Scan 3: Trivy, Dockerfile (C-02)
@@ -54,6 +66,16 @@ jobs:
             | select((.AVDID // .ID) | test("DS-?0*2$"))] | length' config.json)
           echo "Root-user findings: $found"
           jq -r '.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \(.Title)"' config.json
+          # Report: Dockerfile findings; only the root-user check (DS-0002) blocks
+          {
+            echo "## #211 C-02: ${found:-unknown} root-user finding(s) in the Dockerfile"
+            echo
+            echo "| Check | File | Title | Blocks the gate? |"
+            echo "|---|---|---|---|"
+            jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
+              | "| \(.ID) | \($t) | \(.Title) | \(if ((.AVDID // .ID) | test("DS-?0*2$")) then "yes (C-02)" else "no" end) |"' config.json || true
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
           [ "$found" = "0" ]
 
   # Final Gate: any failed scan -> FAIL
@@ -67,6 +89,8 @@ jobs:
         run: |
           if [ "${{ needs.image-scan.result }}" != "success" ] || [ "${{ needs.dockerfile-scan.result }}" != "success" ]; then
             echo "Container Gate: FAILED"
+            echo "### Container Gate: FAILED (C-01 image scan: ${{ needs.image-scan.result }}, C-02 Dockerfile scan: ${{ needs.dockerfile-scan.result }})" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "Container Gate: PASSED"
+          echo "### Container Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
