@@ -6,6 +6,8 @@
 # Test-only change: C-03 also runs on pull requests, so the test can see it.
 # 2026-12-17: a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence;
 #             raw scanner output in the evidence-221 artifact.
+# Scope (owner, 2026-12-17): this gate scans the whole codebase on every PR and push. It is the one exception;
+#             the other gates check only what the PR or push adds.
 name: SCA Gate Pipeline
 
 on:
