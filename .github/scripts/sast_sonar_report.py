@@ -1,114 +1,234 @@
-import base64, json, os, urllib.error, urllib.parse, urllib.request
+import base64
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
 
-host = "http://localhost:9000"
-auth = "Basic " + base64.b64encode((os.environ.get("SONAR_TOKEN", "") + ":").encode()).decode()
-roots = {"head": os.environ["GITHUB_WORKSPACE"], "base": os.path.join(os.environ["RUNNER_TEMP"], "base")}
+HOST = "http://localhost:9000"
+TOKEN = os.environ.get("SONAR_TOKEN", "")
+AUTH = "Basic " + base64.b64encode(f"{TOKEN}:".encode()).decode()
+ROOTS = {
+    "head": os.environ["GITHUB_WORKSPACE"],
+    "base": os.path.join(os.environ["RUNNER_TEMP"], "base"),
+}
 
-def get(path, **q):
-    req = urllib.request.Request(host + path + "?" + urllib.parse.urlencode(q), headers={"Authorization": auth})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.load(r)
+CONTROLS = [
+    ("C-01", "OS command injection (CWE-78)", {"78"}),
+    ("C-02", "Path traversal (CWE-22)", {"22"}),
+    ("C-03", "SQL injection (CWE-89)", {"89"}),
+    ("C-04", "Command injection (CWE-77, or CWE-78)", {"77", "78"}),
+    ("C-05", "Cross-site scripting (CWE-79)", {"79"}),
+]
+GATE_CWES = {"78", "22", "89", "77", "79"}
+CATEGORY_CWES = {
+    "command-injection": {"78", "77"},
+    "sql-injection": {"89"},
+    "path-traversal-injection": {"22"},
+    "xss": {"79"},
+}
 
-def source(key, path):
+
+def api(path, **params):
+    url = f"{HOST}{path}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"Authorization": AUTH})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
+
+
+def source_lines(project, path):
     try:
-        with open(os.path.join(roots[key], path), encoding="utf-8", errors="replace") as fh:
+        with open(os.path.join(ROOTS[project], path), encoding="utf-8", errors="replace") as fh:
             return fh.read().split("\n")
     except OSError:
         return []
 
-def findings(key):
-    try:
-        issues = get("/api/issues/search", componentKeys=key, impactSoftwareQualities="SECURITY", ps=500)["issues"]
-    except urllib.error.HTTPError:
-        issues = get("/api/issues/search", componentKeys=key, types="VULNERABILITY", ps=500)["issues"]
-    hotspots = get("/api/hotspots/search", project=key, ps=500)["hotspots"]
-    out = [{"kind": "vulnerability" if i.get("type") == "VULNERABILITY" else "issue", "rule": i["rule"],
-            "path": i["component"].split(":", 1)[1], "line": i.get("line") or 0, "msg": i.get("message", "")}
-           for i in issues]
-    out += [{"kind": "hotspot", "rule": h["ruleKey"], "path": h["component"].split(":", 1)[1],
-             "line": h.get("line") or 0, "msg": h.get("message", ""), "cat": h.get("securityCategory", "")} for h in hotspots]
-    for f in out:
-        lines = source(key, f["path"])
-        f["text"] = lines[f["line"] - 1].strip() if 0 < f["line"] <= len(lines) else ""
-    return out
 
-controls = [("C-01", "OS command injection (CWE-78)", {"78"}),
-            ("C-02", "Path traversal (CWE-22)", {"22"}),
-            ("C-03", "SQL injection (CWE-89)", {"89"}),
-            ("C-04", "Command injection (CWE-77, or CWE-78)", {"77", "78"}),
-            ("C-05", "Cross-site scripting (CWE-79)", {"79"})]
-gate_cwe = {"78", "22", "89", "77", "79"}
-category_cwe = {"command-injection": {"78", "77"}, "sql-injection": {"89"},
-                "path-traversal-injection": {"22"}, "xss": {"79"}}
+def line_at(lines, number):
+    if 0 < number <= len(lines):
+        return lines[number - 1]
+    return None
 
-status, head, base, cwe_rules = "ok", [], [], {}
-try:
-    for c in sorted(gate_cwe):
-        p = 1
+
+def rules_by_cwe():
+    rules = {}
+    for cwe in sorted(GATE_CWES):
+        page = 1
         while True:
-            r = get("/api/rules/search", cwe=c, f="name", ps=500, p=p)
-            for x in r["rules"]:
-                cwe_rules.setdefault(x["key"], set()).add(c)
-            if p * 500 >= r.get("total", 0):
+            result = api("/api/rules/search", cwe=cwe, f="name", ps=500, p=page)
+            for rule in result["rules"]:
+                rules.setdefault(rule["key"], set()).add(cwe)
+            if page * 500 >= result.get("total", 0):
                 break
-            p += 1
-    if not cwe_rules:
+            page += 1
+    if not rules:
         raise RuntimeError("api/rules/search found no rule for CWE-78, 22, 89, 77 or 79")
-    head = findings("head")
-    if os.path.isdir(roots["base"]):
-        base = findings("base")
-except urllib.error.HTTPError as e:
-    status = f"ERROR (HTTP {e.code} on {e.url.split('?')[0]}: {e.read().decode(errors='replace')[:200]})"
-except Exception as e:
-    status = f"ERROR ({type(e).__name__}: {e})"
+    return rules
 
-for f in head + base:
-    f["cwe"] = sorted(cwe_rules.get(f["rule"], set()) | category_cwe.get(f.get("cat", ""), set()))
-seen = {(b["rule"], b["path"], b["text"]) for b in base}
-for f in head:
-    f["new"] = (f["rule"], f["path"], f["text"]) not in seen
-head.sort(key=lambda f: (not f["new"], f["path"], f["line"]))
-new = [f for f in head if f["new"]]
-hits = [f for f in new if gate_cwe & set(f["cwe"])]
-gate = "FAILED" if status != "ok" or hits else "PASSED"
 
-def res(n):
-    return "ERROR" if status != "ok" else ("FAIL" if n else "PASS")
+def security_issues(project):
+    try:
+        return api(
+            "/api/issues/search",
+            componentKeys=project,
+            impactSoftwareQualities="SECURITY",
+            ps=500,
+        )["issues"]
+    except urllib.error.HTTPError:
+        return api(
+            "/api/issues/search",
+            componentKeys=project,
+            types="VULNERABILITY",
+            ps=500,
+        )["issues"]
 
-def cwes(f):
-    return ", ".join("CWE-" + c for c in f["cwe"]) or "no C-01 to C-05 CWE"
 
-out = [f"## #303 SAST gate (SonarQube Community): {gate}",
-       f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-303-sonar` (sonar-findings.json, this report)",
-       "",
-       f"Server: SonarQube {os.environ.get('VERSION') or '?'} ({os.environ.get('IMAGE') or '?'}). "
-       f"Scope: {os.environ.get('SCOPE') or '?'}. A finding already on main is not reported again unless this change adds it."]
-if status != "ok":
-    out.append(f"**Scan error:** {status}")
-out += ["", "| Control | Rule | Result | Findings |", "|---|---|---|---|"]
-for c, name, s in controls:
-    out.append(f"| {c} | {name} | **{res(sum(1 for f in hits if s & set(f['cwe'])))}** | {sum(1 for f in hits if s & set(f['cwe']))} |")
-out += ["", f"Security findings: {len(head)} on this commit, {len(base)} on the base, {len(new)} new; "
-            f"{len(hits)} of the new ones carry a C-01 to C-05 CWE. A hotspot is code SonarQube asks a reviewer to check. "
-            f"CWE lookup: {len(cwe_rules)} rules on this server carry CWE-78, 22, 89, 77 or 79."]
-for c, name, s in controls:
-    sel = [f for f in hits if s & set(f["cwe"])]
-    out += ["", f"### {c} {name}: {res(len(sel))}"]
-    if not sel:
-        out.append("No findings.")
-    for f in sel:
-        lines = source("head", f["path"])
-        code = f"{f['line']} | {lines[f['line'] - 1]}" if 0 < f["line"] <= len(lines) else "(source not available)"
-        out += [f"#### {f['rule']} ({f['kind']}) · `{f['path']}:{f['line']}` · {cwes(f)}", f["msg"], "```", code, "```"]
-other = [f for f in new if not gate_cwe & set(f["cwe"])]
-out += ["", f"### Other new security findings (do not block): {len(other)}"]
-out += [f"- {f['rule']} ({f['kind']}) `{f['path']}:{f['line']}` {cwes(f)}: {f['msg']}" for f in other]
-out += ["", f"### All security findings on this commit: {len(head)}"]
-out += [f"- {'new' if f['new'] else 'on main'}: {f['rule']} ({f['kind']}) `{f['path']}:{f['line']}` {cwes(f)}: {f['msg']}" for f in head]
+def findings(project, rules):
+    found = []
+    for issue in security_issues(project):
+        found.append({
+            "kind": "vulnerability" if issue.get("type") == "VULNERABILITY" else "issue",
+            "rule": issue["rule"],
+            "path": issue["component"].split(":", 1)[1],
+            "line": issue.get("line") or 0,
+            "msg": issue.get("message", ""),
+            "category": "",
+        })
+    for hotspot in api("/api/hotspots/search", project=project, ps=500)["hotspots"]:
+        found.append({
+            "kind": "hotspot",
+            "rule": hotspot["ruleKey"],
+            "path": hotspot["component"].split(":", 1)[1],
+            "line": hotspot.get("line") or 0,
+            "msg": hotspot.get("message", ""),
+            "category": hotspot.get("securityCategory", ""),
+        })
+    for finding in found:
+        text = line_at(source_lines(project, finding["path"]), finding["line"])
+        finding["text"] = (text or "").strip()
+        cwes = rules.get(finding["rule"], set()) | CATEGORY_CWES.get(finding["category"], set())
+        finding["cwe"] = sorted(cwes)
+    return found
 
-with open("report.md", "w", encoding="utf-8") as fh:
-    fh.write("\n".join(out) + "\n")
-with open("sonar-findings.json", "w", encoding="utf-8") as fh:
-    json.dump({"status": status, "new": new, "head": head, "base": base, "cwe_rule_count": len(cwe_rules)}, fh, indent=1)
-with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-    fh.write(f"gate={gate}\nfound={len(hits)}\n")
+
+def matches(finding, cwes):
+    return bool(cwes & set(finding["cwe"]))
+
+
+def result(status, count):
+    if status != "ok":
+        return "ERROR"
+    return "FAIL" if count else "PASS"
+
+
+def cwe_label(finding):
+    return ", ".join(f"CWE-{cwe}" for cwe in finding["cwe"]) or "no C-01 to C-05 CWE"
+
+
+def summary_line(finding):
+    rule = f"{finding['rule']} ({finding['kind']})"
+    location = f"`{finding['path']}:{finding['line']}`"
+    return f"{rule} {location} {cwe_label(finding)}: {finding['msg']}"
+
+
+def build_report(status, gate, head, base, new, hits, other, rule_count):
+    env = os.environ.get
+    lines = [
+        f"## #303 SAST gate (SonarQube Community): {gate}",
+        f"Run: {env('RUN_URL', '')} · "
+        "Evidence: artifact `evidence-303-sonar` (sonar-findings.json, this report)",
+        "",
+        f"Server: SonarQube {env('VERSION') or '?'} ({env('IMAGE') or '?'}). "
+        f"Scope: {env('SCOPE') or '?'}. "
+        "A finding already on main is not reported again unless this change adds it.",
+    ]
+    if status != "ok":
+        lines.append(f"**Scan error:** {status}")
+
+    lines += ["", "| Control | Rule | Result | Findings |", "|---|---|---|---|"]
+    for control, name, cwes in CONTROLS:
+        count = sum(1 for finding in hits if matches(finding, cwes))
+        lines.append(f"| {control} | {name} | **{result(status, count)}** | {count} |")
+
+    lines += [
+        "",
+        f"Security findings: {len(head)} on this commit, {len(base)} on the base, "
+        f"{len(new)} new; {len(hits)} of the new ones carry a C-01 to C-05 CWE. "
+        "A hotspot is code SonarQube asks a reviewer to check. "
+        f"CWE lookup: {rule_count} rules on this server carry CWE-78, 22, 89, 77 or 79.",
+    ]
+
+    for control, name, cwes in CONTROLS:
+        selected = [finding for finding in hits if matches(finding, cwes)]
+        lines += ["", f"### {control} {name}: {result(status, len(selected))}"]
+        if not selected:
+            lines.append("No findings.")
+        for finding in selected:
+            code = line_at(source_lines("head", finding["path"]), finding["line"])
+            if code is None:
+                snippet = "(source not available)"
+            else:
+                snippet = f"{finding['line']} | {code}"
+            lines += [
+                f"#### {finding['rule']} ({finding['kind']}) · "
+                f"`{finding['path']}:{finding['line']}` · {cwe_label(finding)}",
+                finding["msg"],
+                "```",
+                snippet,
+                "```",
+            ]
+
+    lines += ["", f"### Other new security findings (do not block): {len(other)}"]
+    lines += [f"- {summary_line(finding)}" for finding in other]
+
+    lines += ["", f"### All security findings on this commit: {len(head)}"]
+    for finding in head:
+        state = "new" if finding["new"] else "on main"
+        lines.append(f"- {state}: {summary_line(finding)}")
+    return lines
+
+
+def main():
+    status = "ok"
+    rules, head, base = {}, [], []
+    try:
+        rules = rules_by_cwe()
+        head = findings("head", rules)
+        if os.path.isdir(ROOTS["base"]):
+            base = findings("base", rules)
+    except urllib.error.HTTPError as error:
+        body = error.read().decode(errors="replace")[:200]
+        status = f"ERROR (HTTP {error.code} on {error.url.split('?')[0]}: {body})"
+    except Exception as error:
+        status = f"ERROR ({type(error).__name__}: {error})"
+
+    on_base = {(finding["rule"], finding["path"], finding["text"]) for finding in base}
+    for finding in head:
+        finding["new"] = (finding["rule"], finding["path"], finding["text"]) not in on_base
+    head.sort(key=lambda finding: (not finding["new"], finding["path"], finding["line"]))
+
+    new = [finding for finding in head if finding["new"]]
+    hits = [finding for finding in new if matches(finding, GATE_CWES)]
+    other = [finding for finding in new if not matches(finding, GATE_CWES)]
+    gate = "FAILED" if status != "ok" or hits else "PASSED"
+
+    report = build_report(status, gate, head, base, new, hits, other, len(rules))
+    with open("report.md", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(report) + "\n")
+
+    evidence = {
+        "status": status,
+        "new": new,
+        "head": head,
+        "base": base,
+        "cwe_rule_count": len(rules),
+    }
+    with open("sonar-findings.json", "w", encoding="utf-8") as fh:
+        json.dump(evidence, fh, indent=1)
+
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+        fh.write(f"gate={gate}\nfound={len(hits)}\n")
+
+
+if __name__ == "__main__":
+    main()
