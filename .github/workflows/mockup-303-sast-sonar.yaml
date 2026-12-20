@@ -124,7 +124,7 @@ jobs:
                   issues = get("/api/issues/search", componentKeys=key, impactSoftwareQualities="SECURITY", ps=500)["issues"]
               except urllib.error.HTTPError:
                   issues = get("/api/issues/search", componentKeys=key, types="VULNERABILITY", ps=500)["issues"]
-              hotspots = get("/api/hotspots/search", projectKey=key, ps=500)["hotspots"]
+              hotspots = get("/api/hotspots/search", project=key, ps=500)["hotspots"]
               out = [{"kind": "vulnerability" if i.get("type") == "VULNERABILITY" else "issue", "rule": i["rule"],
                       "path": i["component"].split(":", 1)[1], "line": i.get("line") or 0, "msg": i.get("message", "")}
                      for i in issues]
