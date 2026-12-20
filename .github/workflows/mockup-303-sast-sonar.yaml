@@ -75,8 +75,9 @@ jobs:
               -v "$2:/usr/src" -v "$RUNNER_TEMP/empty-classes:/empty" -v "$RUNNER_TEMP/sonar-home:/tmp/sonar-home" \
               sonarsource/sonar-scanner-cli \
               -Dsonar.projectKey="$1" -Dsonar.sources=. -Dsonar.java.binaries=/empty \
-              -Dsonar.scm.disabled=true -Dsonar.exclusions=".github/**"
-            task=$(sed -n 's/^ceTaskId=//p' "$2/.scannerwork/report-task.txt")
+              -Dsonar.scm.disabled=true -Dsonar.exclusions=".github/**" \
+              -Dsonar.working.directory="/tmp/sonar-home/work-$1"
+            task=$(sed -n 's/^ceTaskId=//p' "$RUNNER_TEMP/sonar-home/work-$1/report-task.txt")
             for i in $(seq 1 100); do
               st=$(curl -sf -u "$SONAR_TOKEN:" "http://localhost:9000/api/ce/task?id=$task" | jq -r .task.status)
               case "$st" in
@@ -139,6 +140,8 @@ jobs:
               head = findings("head")
               if os.path.isdir(roots["base"]):
                   base = findings("base")
+          except urllib.error.HTTPError as e:
+              status = f"ERROR (HTTP {e.code} on {e.url.split('?')[0]}: {e.read().decode(errors='replace')[:200]})"
           except Exception as e:
               status = f"ERROR ({type(e).__name__}: {e})"
 
