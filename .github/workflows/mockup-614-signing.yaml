@@ -186,11 +186,13 @@ jobs:
       - name: "Sign the provenance with a throwaway key, then verify it and every file"
         id: cosign
         run: |
-          keys="$RUNNER_TEMP/keys"; mkdir -p "$keys"
+          keys="$RUNNER_TEMP/keys"; mkdir -p "$keys"; trap 'rm -rf "$keys"' EXIT
           export COSIGN_PASSWORD=""
           (cd "$keys" && cosign generate-key-pair > /dev/null)
           cp "$keys/cosign.pub" provenance.pub
-          cosign sign-blob --yes --key "$keys/cosign.key" --tlog-upload=false \
+          cosign signing-config create --out "$keys/offline.json"
+          echo "signing config: $(jq -c . "$keys/offline.json")"
+          cosign sign-blob --yes --key "$keys/cosign.key" --signing-config "$keys/offline.json" \
             --bundle provenance.sigstore.json provenance.json > /dev/null
           rm -rf "$keys"
           if out=$(cosign verify-blob --key provenance.pub --bundle provenance.sigstore.json \
