@@ -233,6 +233,7 @@ jobs:
             echo "|---|---|---|---|"
             cat evidence/c01.row 2>/dev/null || echo "| C-01 | Image has a CVE in CISA KEV | **ERROR (no result, job: $C01_JOB)** | - |"
             cat evidence/c02.row 2>/dev/null || echo "| C-02 | Image runs as root | **ERROR (no result, job: $C02_JOB)** | - |"
+            echo "| **Total** | | **$gate** | **$(cat evidence/c0*.row 2>/dev/null | awk -F'|' '{gsub(/ /, "", $5)} $5 ~ /^[0-9]+$/ {s += $5} END {print s + 0}')** |"
             echo
             cat evidence/c01.md evidence/c02.md 2>/dev/null
           } > report.md
