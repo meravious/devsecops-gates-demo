@@ -1,8 +1,7 @@
-# Test fixture for the #211 and #241 mock-ups: should FAIL. Never run.
+# Test fixture for the #241 pass case: no EICAR line, so the image and the release files carry no test file.
 # #211 C-01: log4j-core 2.14.1 carries CVE-2021-44228 (Log4Shell, in CISA KEV). Fetched in the runner, never run.
-# #211 C-02: no USER line, so the image runs as root.
-# #241 C-02: the build writes the EICAR test string into a layer. The two halves keep the full string out of the repo.
 FROM python:3.12-slim
 ADD https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar /opt/app/lib/
-RUN printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-' 'ANTIVIRUS-TEST-FILE!$H+H*' > /opt/eicar.com
+RUN printf 'release notes\n' > /opt/app/NOTES.txt
+USER 65534
 CMD ["python", "-c", "print('ok')"]
