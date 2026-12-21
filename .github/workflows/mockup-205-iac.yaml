@@ -150,6 +150,7 @@ jobs:
             echo "| Control | Rule | Result | Findings |"
             echo "|---|---|---|---|"
             cat table.md
+            echo "| **Total** | | **$gate** | **$total** |"
             echo
             cat details.md
           } > report.md
