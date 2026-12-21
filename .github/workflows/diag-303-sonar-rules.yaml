@@ -1,0 +1,158 @@
+name: "Diag: SonarQube Community rules for #303"
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: "Why SonarQube Community misses the #303 sinks"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Start SonarQube Community Build
+        run: |
+          sudo sysctl -w vm.max_map_count=524288
+          sudo sysctl -w fs.file-max=131072
+          docker run -d --name sonarqube -p 9000:9000 \
+            --ulimit nofile=131072:131072 --ulimit nproc=8192:8192 sonarqube:community
+          s=""
+          for i in $(seq 1 90); do
+            s=$(curl -s http://localhost:9000/api/system/status | jq -r '.status // empty' 2>/dev/null || true)
+            [ "$s" = UP ] && break
+            sleep 5
+          done
+          [ "$s" = UP ] || exit 1
+          pw="Aa1!$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          curl -sf -u admin:admin -X POST http://localhost:9000/api/users/change_password \
+            --data-urlencode login=admin --data-urlencode previousPassword=admin --data-urlencode "password=$pw"
+          echo "ADMIN_PW=$pw" >> "$GITHUB_ENV"
+
+      - name: Diagnose
+        run: |
+          mkdir -p "$RUNNER_TEMP/sonar-home"
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.parse
+          import urllib.request
+
+          HOST = "http://localhost:9000"
+          AUTH = "Basic " + base64.b64encode(f"admin:{os.environ['ADMIN_PW']}".encode()).decode()
+          CWES = "78,22,89,77,79"
+          out = []
+
+
+          def call(path, method="GET", **params):
+              query = urllib.parse.urlencode(params)
+              url = f"{HOST}{path}" + (f"?{query}" if method == "GET" else "")
+              data = query.encode() if method == "POST" else None
+              request = urllib.request.Request(url, data=data, method=method,
+                                               headers={"Authorization": AUTH})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  body = response.read()
+                  return json.loads(body) if body else {}
+
+
+          def scan(project):
+              call("/api/projects/create", "POST", project=project, name=project)
+              return project
+
+
+          def run_scanner(project):
+              subprocess.run([
+                  "docker", "run", "--rm", "--network", "host",
+                  "--user", f"{os.getuid()}:{os.getgid()}",
+                  "-e", "SONAR_HOST_URL=http://localhost:9000",
+                  "-e", f"SONAR_TOKEN={token}",
+                  "-e", "SONAR_USER_HOME=/tmp/sonar-home",
+                  "-v", f"{os.environ['GITHUB_WORKSPACE']}:/usr/src",
+                  "-v", f"{os.environ['RUNNER_TEMP']}/sonar-home:/tmp/sonar-home",
+                  "sonarsource/sonar-scanner-cli",
+                  f"-Dsonar.projectKey={project}",
+                  "-Dsonar.sources=app",
+                  "-Dsonar.inclusions=app/pr_change.py",
+                  "-Dsonar.scm.disabled=true",
+                  f"-Dsonar.working.directory=/tmp/sonar-home/work-{project}",
+              ], check=True)
+              time.sleep(5)
+              for _ in range(60):
+                  tasks = call("/api/ce/activity", component=project)["tasks"]
+                  if tasks and tasks[0]["status"] in ("SUCCESS", "FAILED", "CANCELED"):
+                      return tasks[0]["status"]
+                  time.sleep(3)
+              return "TIMEOUT"
+
+
+          def findings(project):
+              issues = call("/api/issues/search", componentKeys=project, ps=500)["issues"]
+              hotspots = call("/api/hotspots/search", project=project, ps=500)["hotspots"]
+              rows = [f"- issue {i['rule']} line {i.get('line')}: {i['message']}" for i in issues]
+              rows += [f"- hotspot {h['ruleKey']} line {h.get('line')} "
+                       f"[{h.get('securityCategory')}]: {h['message']}" for h in hotspots]
+              return rows or ["- nothing"]
+
+
+          token = call("/api/user_tokens/generate", "POST", name="diag")["token"]
+          print(f"::add-mask::{token}")
+
+          version = urllib.request.urlopen(f"{HOST}/api/server/version").read().decode()
+          edition = call("/api/navigation/global").get("edition", "?")
+          out += ["## Why SonarQube Community misses the #303 sinks", "",
+                  f"Server {version}, edition: **{edition}**", ""]
+
+          repos = call("/api/rules/repositories", language="py")["repositories"]
+          out += ["### Python rule repositories on this server",
+                  ", ".join(sorted(r["key"] for r in repos)), ""]
+
+          default = [p for p in call("/api/qualityprofiles/search", language="py")["profiles"]
+                     if p["isDefault"]][0]
+          rules = call("/api/rules/search", languages="py", cwe=CWES, ps=500,
+                       f="name,repo,lang,securityStandards")["rules"]
+          active = {r["key"] for r in call("/api/rules/search", languages="py", cwe=CWES, ps=500,
+                                           qprofile=default["key"], activation="true")["rules"]}
+          out += [f"### Python rules tagged CWE-78, 22, 89, 77 or 79: {len(rules)}",
+                  f"Default profile: {default['name']}", "",
+                  "| Rule | Type | Active by default | CWEs | Name |", "|---|---|---|---|---|"]
+          for r in sorted(rules, key=lambda r: r["key"]):
+              cwes = ", ".join(s for s in r.get("securityStandards", []) if s.startswith("cwe"))
+              out.append(f"| {r['key']} | {r.get('type')} | {'yes' if r['key'] in active else 'no'} "
+                         f"| {cwes} | {r['name']} |")
+          out.append("")
+
+          scan("default-profile")
+          status = run_scanner("default-profile")
+          out += [f"### Scan of app/pr_change.py with the default profile ({status})"]
+          out += findings("default-profile") + [""]
+
+          copy = call("/api/qualityprofiles/copy", "POST", fromKey=default["key"],
+                      toName="all-security")
+          call("/api/qualityprofiles/activate_rules", "POST", targetKey=copy["key"],
+               languages="py", types="VULNERABILITY,SECURITY_HOTSPOT")
+          call("/api/qualityprofiles/activate_rules", "POST", targetKey=copy["key"],
+               languages="py", cwe=CWES)
+          scan("all-security")
+          call("/api/qualityprofiles/add_project", "POST", language="py",
+               project="all-security", qualityProfile="all-security")
+          status = run_scanner("all-security")
+          count = call("/api/rules/search", languages="py", qprofile=copy["key"],
+                       activation="true", types="VULNERABILITY,SECURITY_HOTSPOT", ps=1)["total"]
+          out += [f"### Scan of app/pr_change.py with every Python security rule active "
+                  f"({count} rules, {status})"]
+          out += findings("all-security") + [""]
+
+          text = "\n".join(out) + "\n"
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(text)
+          PY
