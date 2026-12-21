@@ -19,6 +19,19 @@ HOTSPOT_CWES = {
 }
 
 
+MODES = {
+    "enforce": "A failed control blocks the merge.",
+    "warning": "The gate reports but does not block the merge.",
+    "monitor": "Report only, in the evidence artifact; the gate does not block the merge.",
+}
+
+
+def mode_line():
+    mode = os.environ.get("GATE_MODE", "enforce")
+    note = MODES.get(mode, f"Unknown mode, so the gate enforces. {MODES['enforce']}")
+    return f"Mode: **{mode}**. {note}"
+
+
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout
 
@@ -147,6 +160,7 @@ def main():
 
     lines = [
         f"## #303 SAST gate: {gate}",
+        mode_line(),
         f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifacts `evidence-303`, `codeql-sarif`, `sonar-results`",
         "",
         f"Scope: {scope}. " + " ".join(f"{tool}: {value}." for tool, value in status.items()),

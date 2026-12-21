@@ -20,9 +20,24 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
 
 permissions:
   contents: read
+
+env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
 
 jobs:
   semgrep-scan:
@@ -104,6 +119,12 @@ jobs:
           total=$(count '^(78|22|89|79)$')
           sum() { s=0; for x in "$@"; do case "$x" in ""|*[!0-9]*) ;; *) s=$((s + x)) ;; esac; done; echo "$s"; }
           if [ "$total" = "0" ]; then gate=PASSED; else gate=FAILED; fi
+          case "$GATE_MODE" in
+            enforce) note="A failed control blocks the merge." ;;
+            warning) note="The gate reports but does not block the merge." ;;
+            monitor) note="Report only, in the evidence artifact; the gate does not block the merge." ;;
+            *) note="Unknown mode, so the gate enforces. A failed control blocks the merge." ;;
+          esac
           section() {  # control, rule text, cwe regex, note
             n=$(count "$3"); echo "### $1 $2: $(res "$n")"
             [ -n "$4" ] && echo "$4"
@@ -120,6 +141,7 @@ jobs:
             echo; }
           {
             echo "## #303 SAST gate: $gate"
+            echo "Mode: **$GATE_MODE**. $note"
             echo "Run: $RUN_URL · Evidence: artifact \`evidence-303\` (semgrep.json, this report)"
             echo
             echo "Scope: $SCOPE. A finding already on main is not reported again unless this change adds it."
@@ -150,7 +172,7 @@ jobs:
             jq -r '.errors[]? | "- \(.type | if type == "array" then .[0] else . end) in `\(.path // "-")`"' semgrep.json 2>/dev/null | sort | uniq -c | sed -E 's/^ *([0-9]+) (.*)$/\2 (x\1)/'
             echo
           } > report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$GATE_MODE" = monitor ] || cat report.md >> "$GITHUB_STEP_SUMMARY"
           cat report.md
       - uses: actions/upload-artifact@v7
         if: always()
@@ -170,9 +192,13 @@ jobs:
       - name: Check Gate Results
         run: |
           if [ "${{ needs.semgrep-scan.result }}" != "success" ] || [ "${{ needs.semgrep-scan.outputs.found }}" != "0" ]; then
-            echo "SAST Gate: FAILED"
+            echo "SAST Gate: FAILED (mode: $GATE_MODE)"
+            case "$GATE_MODE" in
+              monitor) exit 0 ;;
+              warning) echo "::warning title=#303 SAST gate::Controls failed in warning mode; the merge is not blocked"; exit 0 ;;
+            esac
             echo "### SAST Gate: FAILED (scan job: ${{ needs.semgrep-scan.result }}, found: ${{ needs.semgrep-scan.outputs.found }})" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "SAST Gate: PASSED"
-          echo "### SAST Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
+          [ "$GATE_MODE" = monitor ] || echo "### SAST Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
