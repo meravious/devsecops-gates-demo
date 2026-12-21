@@ -1,0 +1,1 @@
+#614 test fixture: this is not a valid Windows PE file, so the signing service must reject it. Must FAIL S-01.
