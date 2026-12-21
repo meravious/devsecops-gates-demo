@@ -44,6 +44,7 @@ jobs:
           import os
           import subprocess
           import time
+          import urllib.error
           import urllib.parse
           import urllib.request
 
@@ -59,9 +60,12 @@ jobs:
               data = query.encode() if method == "POST" else None
               request = urllib.request.Request(url, data=data, method=method,
                                                headers={"Authorization": AUTH})
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  body = response.read()
-                  return json.loads(body) if body else {}
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      body = response.read()
+                      return json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(f"{method} {path} {params}: HTTP {error.code} {error.read()[:300]}")
 
 
           def scan(project):
@@ -117,16 +121,21 @@ jobs:
 
           default = [p for p in call("/api/qualityprofiles/search", language="py")["profiles"]
                      if p["isDefault"]][0]
-          rules = call("/api/rules/search", languages="py", cwe=CWES, ps=500,
-                       f="name,repo,lang,securityStandards")["rules"]
+          rule_cwes, rules = {}, {}
+          for cwe in CWES.split(","):
+              for r in call("/api/rules/search", languages="py", cwe=cwe, ps=500,
+                            f="name,repo,lang")["rules"]:
+                  rules[r["key"]] = r
+                  rule_cwes.setdefault(r["key"], []).append(f"CWE-{cwe}")
+          rules = list(rules.values())
           active = {r["key"] for r in call("/api/rules/search", languages="py", cwe=CWES, ps=500,
                                            qprofile=default["key"], activation="true")["rules"]}
           out += [f"### Python rules tagged CWE-78, 22, 89, 77 or 79: {len(rules)}",
                   f"Default profile: {default['name']}", "",
-                  "| Rule | Type | Active by default | CWEs | Name |", "|---|---|---|---|---|"]
+                  "| Rule | Repo | Type | Active by default | CWEs | Name |", "|---|---|---|---|---|---|"]
           for r in sorted(rules, key=lambda r: r["key"]):
-              cwes = ", ".join(s for s in r.get("securityStandards", []) if s.startswith("cwe"))
-              out.append(f"| {r['key']} | {r.get('type')} | {'yes' if r['key'] in active else 'no'} "
+              cwes = ", ".join(rule_cwes[r["key"]])
+              out.append(f"| {r['key']} | {r.get('repo')} | {r.get('type')} | {'yes' if r['key'] in active else 'no'} "
                          f"| {cwes} | {r['name']} |")
           out.append("")
 
