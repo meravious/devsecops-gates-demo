@@ -91,7 +91,7 @@ def main():
             continue
         out += ["", f"### {control} {name}: FAIL"]
         for (path, line), loc in selected:
-            out += [f"#### `{path}:{line}`", f"- Found by: **Semgrep** ({', '.join(sorted(loc['rules']))})"]
+            out += [f"#### `{path}:{line}`", f"- Rule: {', '.join(sorted(loc['rules']))}"]
             code = source_lines(path, line, loc["end"])
             if code:
                 out += ["```", *code, "```"]
