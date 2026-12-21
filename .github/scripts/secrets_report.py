@@ -14,8 +14,15 @@ GITLEAKS_RULES = {
     "npm-access-token": "C-02",
     "private-key": "C-03",
 }
-TRUFFLEHOG_DETECTORS = [("aws", "C-01"), ("azure", "C-01"), ("github", "C-02"), ("npm", "C-02"), ("privatekey", "C-03")]
+TRUFFLEHOG_DETECTORS = [
+    ("aws", "C-01"),
+    ("azure", "C-01"),
+    ("github", "C-02"),
+    ("npm", "C-02"),
+    ("privatekey", "C-03"),
+]
 MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
+FOUND_BY = ["Both", "Gitleaks only", "TruffleHog only"]
 
 
 def gitleaks_hits(path):
@@ -27,12 +34,21 @@ def gitleaks_hits(path):
             where = result["locations"][0]["physicalLocation"]
             rule = result["ruleId"]
             hits.append({
-                "tool": "Gitleaks", "rule": rule, "control": GITLEAKS_RULES.get(rule, "other"),
+                "tool": "Gitleaks",
+                "rule": rule,
+                "control": GITLEAKS_RULES.get(rule, "other"),
                 "file": where["artifactLocation"]["uri"].removeprefix("/").removeprefix("repo/"),
                 "line": where.get("region", {}).get("startLine", 0),
                 "commit": result.get("partialFingerprints", {}).get("commitSha", ""),
             })
     return hits
+
+
+def trufflehog_control(detector):
+    for prefix, control in TRUFFLEHOG_DETECTORS:
+        if detector.lower().startswith(prefix):
+            return control
+    return "other"
 
 
 def trufflehog_hits(path):
@@ -43,11 +59,14 @@ def trufflehog_hits(path):
                 continue
             item = json.loads(row)
             git = item.get("SourceMetadata", {}).get("Data", {}).get("Git", {})
-            name = item.get("DetectorName", "")
-            control = next((c for prefix, c in TRUFFLEHOG_DETECTORS if name.lower().startswith(prefix)), "other")
+            detector = item.get("DetectorName", "")
             hits.append({
-                "tool": "TruffleHog", "rule": name, "control": control,
-                "file": git.get("file", ""), "line": git.get("line", 0), "commit": git.get("commit", ""),
+                "tool": "TruffleHog",
+                "rule": detector,
+                "control": trufflehog_control(detector),
+                "file": git.get("file", ""),
+                "line": git.get("line", 0),
+                "commit": git.get("commit", ""),
             })
     return hits
 
@@ -56,12 +75,16 @@ def merge(hits):
     findings = {}
     for hit in hits:
         key = (hit["control"], hit["file"], hit["line"])
-        item = findings.setdefault(key, {
-            "control": hit["control"], "file": hit["file"], "line": hit["line"], "tools": {}, "commits": set(),
+        finding = findings.setdefault(key, {
+            "control": hit["control"],
+            "file": hit["file"],
+            "line": hit["line"],
+            "tools": {},
+            "commits": set(),
         })
-        item["tools"].setdefault(hit["tool"], set()).add(hit["rule"])
+        finding["tools"].setdefault(hit["tool"], set()).add(hit["rule"])
         if hit["commit"]:
-            item["commits"].add(hit["commit"])
+            finding["commits"].add(hit["commit"])
     return sorted(findings.values(), key=lambda f: (f["control"], f["file"], f["line"]))
 
 
@@ -85,54 +108,40 @@ def masked_line(path, number):
     return f"{key.group(1)} <value masked>" if key else "<value masked>"
 
 
-def main():
-    mode = os.environ.get("GATE_MODE", "enforce")
-    if mode not in MODES:
-        mode = "enforce"
-    sources = {
-        "Gitleaks": (gitleaks_hits, "gitleaks.sarif", "GITLEAKS_STEP"),
-        "TruffleHog": (trufflehog_hits, "trufflehog.json", "TRUFFLEHOG_STEP"),
-    }
+def load_hits():
+    sources = [
+        ("Gitleaks", gitleaks_hits, "gitleaks.sarif", "GITLEAKS_STEP"),
+        ("TruffleHog", trufflehog_hits, "trufflehog.json", "TRUFFLEHOG_STEP"),
+    ]
     hits, errors = [], []
-    for tool, (load, path, job) in sources.items():
+    for tool, load, path, step in sources:
         try:
-            if os.environ.get(job, "success") != "success":
-                raise RuntimeError(f"scan step {os.environ.get(job)}")
+            if os.environ.get(step, "success") != "success":
+                raise RuntimeError(f"scan step {os.environ.get(step)}")
             hits += load(path)
         except Exception as error:
             errors.append(f"{tool} ({error})")
+    return hits, errors
 
-    findings = merge(hits)
-    gate = "FAILED" if errors or findings else "PASSED"
-    if errors:
-        why = "scan result missing: " + "; ".join(errors)
-    elif findings:
-        why = f"{len(findings)} secret(s) found in the scanned commits"
-    else:
-        why = "no secret found in the scanned commits"
 
-    controls = list(CONTROLS)
-    if any(f["control"] == "other" for f in findings):
-        controls.append(("other", "Other secret rule"))
+def summary_table(controls, findings, errors, gate):
     lines = [
-        f"## #301 Secrets gate: {gate}",
-        f"Mode: **{MODES[mode]}**",
-        f"**Why:** {why}.",
-        f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-301`. Values are masked.",
-        "",
         "| Control | Rule | Result | Findings | Both | Gitleaks only | TruffleHog only |",
         "|---|---|---|---|---|---|---|",
     ]
-    columns = ["Both", "Gitleaks only", "TruffleHog only"]
     totals = [0, 0, 0, 0]
     for control, name in controls:
         selected = [f for f in findings if f["control"] == control]
-        counts = [len(selected)] + [sum(1 for f in selected if found_by(f) == c) for c in columns]
+        counts = [len(selected)] + [sum(1 for f in selected if found_by(f) == column) for column in FOUND_BY]
         result = "ERROR" if errors else "FAIL" if selected else "PASS"
         lines.append(f"| {control} | {name} | **{result}** | " + " | ".join(map(str, counts)) + " |")
-        totals = [t + c for t, c in zip(totals, counts)]
+        totals = [total + count for total, count in zip(totals, counts)]
     lines.append(f"| **Total** | | **{gate}** | " + " | ".join(f"**{n}**" for n in totals) + " |")
+    return lines
 
+
+def finding_sections(controls, findings):
+    lines = []
     for control, name in controls:
         selected = [f for f in findings if f["control"] == control]
         if not selected:
@@ -149,15 +158,55 @@ def main():
                 lines.append("- File is not in the current tree (only in history).")
             else:
                 lines += ["```", f"{f['line']} | {text}", "```"]
+    return lines
 
+
+def evidence(mode, gate, errors, findings):
+    items = []
+    for f in findings:
+        items.append(dict(
+            f,
+            found_by=found_by(f),
+            tools={tool: sorted(rules) for tool, rules in f["tools"].items()},
+            commits=sorted(f["commits"]),
+        ))
+    return {"gate": gate, "mode": mode, "errors": errors, "findings": items}
+
+
+def main():
+    mode = os.environ.get("GATE_MODE", "enforce")
+    if mode not in MODES:
+        mode = "enforce"
+
+    hits, errors = load_hits()
+    findings = merge(hits)
+    gate = "FAILED" if errors or findings else "PASSED"
+    if errors:
+        why = "scan result missing: " + "; ".join(errors)
+    elif findings:
+        why = f"{len(findings)} secret(s) found in the scanned commits"
+    else:
+        why = "no secret found in the scanned commits"
+
+    controls = list(CONTROLS)
+    if any(f["control"] == "other" for f in findings):
+        controls.append(("other", "Other secret rule"))
+
+    lines = [
+        f"## #301 Secrets gate: {gate}",
+        f"Mode: **{MODES[mode]}**",
+        f"**Why:** {why}.",
+        f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-301`. Values are masked.",
+        "",
+    ]
+    lines += summary_table(controls, findings, errors, gate)
+    lines += finding_sections(controls, findings)
     with open("report.md", "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
     with open("secrets.json", "w", encoding="utf-8") as fh:
-        json.dump({
-            "gate": gate, "mode": mode, "errors": errors,
-            "findings": [dict(f, found_by=found_by(f), tools={t: sorted(r) for t, r in f["tools"].items()},
-                              commits=sorted(f["commits"])) for f in findings],
-        }, fh, indent=2)
+        json.dump(evidence(mode, gate, errors, findings), fh, indent=2)
+
     raise SystemExit(1 if gate == "FAILED" else 0)
 
 
