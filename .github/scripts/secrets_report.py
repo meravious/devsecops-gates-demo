@@ -158,12 +158,6 @@ def main():
             "findings": [dict(f, found_by=found_by(f), tools={t: sorted(r) for t, r in f["tools"].items()},
                               commits=sorted(f["commits"])) for f in findings],
         }, fh, indent=2)
-    level = {"enforce": "error", "warning": "warning"}.get(mode)
-    if level:
-        for f in findings:
-            rules = "; ".join(f"{tool}: {', '.join(sorted(r))}" for tool, r in sorted(f["tools"].items()))
-            print(f"::{level} file={f['file']},line={f['line']},title=#301 {f['control']} secret ({found_by(f)})::"
-                  f"Found by: {found_by(f)} ({rules}). Remove it and rotate the credential.")
     raise SystemExit(1 if gate == "FAILED" else 0)
 
 
