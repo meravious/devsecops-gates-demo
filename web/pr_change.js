@@ -9,7 +9,7 @@ app.get("/pr-ping", (req, res) => {
   exec("ping -c 1 " + req.query.host, (err, out) => res.send(out));
 });
 
-// C-03 CWE-79: cross-site scripting
+// C-04 CWE-79: cross-site scripting
 app.get("/pr-hello", (req, res) => {
   res.send("<p>Hello " + req.query.name + "</p>");
 });

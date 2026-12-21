@@ -15,12 +15,15 @@ ROOTS = {
 
 CONTROLS = [
     ("C-01", "OS command injection (CWE-78)", {"78"}),
-    ("C-02", "Command injection (CWE-77, or CWE-78)", {"77", "78"}),
-    ("C-03", "Cross-site scripting (CWE-79)", {"79"}),
+    ("C-02", "Path traversal (CWE-22)", {"22"}),
+    ("C-03", "SQL injection (CWE-89)", {"89"}),
+    ("C-04", "Cross-site scripting (CWE-79)", {"79"}),
 ]
-GATE_CWES = {"78", "77", "79"}
+GATE_CWES = {"78", "22", "89", "79"}
 CATEGORY_CWES = {
-    "command-injection": {"78", "77"},
+    "command-injection": {"78"},
+    "path-traversal-injection": {"22"},
+    "sql-injection": {"89"},
     "xss": {"79"},
 }
 
@@ -58,7 +61,7 @@ def rules_by_cwe():
                 break
             page += 1
     if not rules:
-        raise RuntimeError("api/rules/search found no rule for CWE-78, 77 or 79")
+        raise RuntimeError("api/rules/search found no rule for CWE-78, 22, 89 or 79")
     return rules
 
 
@@ -118,7 +121,7 @@ def result(status, count):
 
 
 def cwe_label(finding):
-    return ", ".join(f"CWE-{cwe}" for cwe in finding["cwe"]) or "no C-01 to C-03 CWE"
+    return ", ".join(f"CWE-{cwe}" for cwe in finding["cwe"]) or "no C-01 to C-04 CWE"
 
 
 def summary_line(finding):
@@ -149,9 +152,9 @@ def build_report(status, gate, head, base, new, hits, other, rule_count):
     lines += [
         "",
         f"Security findings: {len(head)} on this commit, {len(base)} on the base, "
-        f"{len(new)} new; {len(hits)} of the new ones carry a C-01 to C-03 CWE. "
+        f"{len(new)} new; {len(hits)} of the new ones carry a C-01 to C-04 CWE. "
         "A hotspot is code SonarQube asks a reviewer to check. "
-        f"CWE lookup: {rule_count} rules on this server carry CWE-78, 77 or 79.",
+        f"CWE lookup: {rule_count} rules on this server carry CWE-78, 22, 89 or 79.",
     ]
 
     for control, name, cwes in CONTROLS:
