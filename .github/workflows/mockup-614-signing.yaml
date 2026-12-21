@@ -1,0 +1,221 @@
+name: Signing Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
+
+permissions:
+  contents: read
+
+env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
+  FILE_FILTER: '\.(exe|dll|sys|efi|scr|msi|msix|msixbundle|appx|appxbundle)$'
+  VENDOR_LIST: .github/signing/vendor-signed.txt
+
+jobs:
+  build:
+    name: "Build"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: "Build the release files"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 > /dev/null
+          bash release/build.sh dist
+          find dist -type f | sort
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-unsigned
+          path: dist
+
+  sign:
+    name: "Mock Signing Service"
+    needs: [build]
+    runs-on: ubuntu-latest
+    outputs:
+      rejected: ${{ steps.sign.outputs.rejected }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-unsigned
+          path: dist
+      - name: "Sign executables and installers with a test CA"
+        id: sign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osslsigncode > /dev/null
+          keys="$RUNNER_TEMP/keys"; mkdir -p "$keys" ca
+          openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj "/CN=Mock Signing Service Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$keys/ca.key" -out ca/mock-ca.pem 2> /dev/null
+          openssl req -newkey rsa:3072 -nodes -subj "/CN=Mock Release Signing (TEST ONLY)" \
+            -keyout "$keys/sign.key" -out "$keys/sign.csr" 2> /dev/null
+          printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=codeSigning\n' > "$keys/ext.cnf"
+          openssl x509 -req -days 1 -in "$keys/sign.csr" -CA ca/mock-ca.pem -CAkey "$keys/ca.key" -CAcreateserial \
+            -extfile "$keys/ext.cnf" -out "$keys/sign.pem" 2> /dev/null
+          rejected='[]'
+          while IFS= read -r f; do
+            rel="${f#dist/}"
+            if grep -qxF "$rel" "$VENDOR_LIST" 2> /dev/null; then echo "skip (vendor-signed): $rel"; continue; fi
+            if out=$(osslsigncode sign -certs "$keys/sign.pem" -key "$keys/sign.key" -n "Gate demo" -h sha256 \
+                -in "$f" -out "$f.signed" 2>&1); then
+              mv "$f.signed" "$f"; echo "signed: $rel"
+            else
+              rm -f "$f.signed"; echo "rejected: $rel: $out"
+              rejected=$(jq -c --arg f "$rel" --arg e "$(tail -n 1 <<< "$out")" '. + [{file: $f, error: $e}]' <<< "$rejected")
+            fi
+          done < <(find dist -type f | sort | { grep -E "$FILE_FILTER" || true; })
+          rm -rf "$keys"
+          echo "rejected=$rejected" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-signed
+          path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mock-signing-ca
+          path: ca/mock-ca.pem
+
+  verify:
+    name: "Verify Signatures"
+    needs: [sign]
+    runs-on: ubuntu-latest
+    outputs:
+      signatures: ${{ steps.verify.outputs.signatures }}
+      files: ${{ steps.verify.outputs.files }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-signed
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: mock-signing-ca
+          path: ca
+      - name: "Check each executable and installer"
+        id: verify
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osslsigncode > /dev/null
+          cat ca/mock-ca.pem /etc/ssl/certs/ca-certificates.crt > "$RUNNER_TEMP/trust.pem"
+          signatures='[]'
+          while IFS= read -r f; do
+            rel="${f#dist/}"
+            if out=$(osslsigncode verify -in "$f" -CAfile "$RUNNER_TEMP/trust.pem" 2>&1); then status=valid; else status=invalid; fi
+            reason=$({ grep -m 1 -iE "no signature|failed|error|unrecognized" <<< "$out" || true; } | sed 's/^[[:space:]]*//')
+            signer=$({ grep -m 1 -E "^[[:space:]]*Subject:" <<< "$out" || true; } | sed 's/^[[:space:]]*Subject:[[:space:]]*//')
+            echo "$status: $rel ${reason:-$signer}"
+            signatures=$(jq -c --arg f "$rel" --arg s "$status" --arg r "$reason" --arg n "$signer" \
+              '. + [{file: $f, status: $s, reason: $r, signer: $n}]' <<< "$signatures")
+          done < <(find dist -type f | sort | { grep -E "$FILE_FILTER" || true; })
+          files=$(cd dist && find . -type f | sed 's|^\./||' | sort | while IFS= read -r f; do
+            jq -nc --arg f "$f" --arg d "$(sha256sum "$f" | cut -d ' ' -f 1)" '{file: $f, sha256: $d}'; done | jq -sc .)
+          echo "signatures=$signatures" >> "$GITHUB_OUTPUT"
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+
+  provenance:
+    name: "Provenance"
+    needs: [verify]
+    runs-on: ubuntu-latest
+    outputs:
+      provenance: ${{ steps.slsa.outputs.provenance }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-signed
+          path: dist
+      - name: "SLSA provenance v1 for the signed files"
+        id: slsa
+        env:
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW: ${{ github.workflow_ref }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          subjects=$(cd dist && find . -type f | sed 's|^\./||' | sort | while IFS= read -r f; do
+            jq -nc --arg f "$f" --arg d "$(sha256sum "$f" | cut -d ' ' -f 1)" '{name: $f, digest: {sha256: $d}}'; done | jq -sc .)
+          jq -n --argjson subjects "$subjects" '{
+            _type: "https://in-toto.io/Statement/v1",
+            subject: $subjects,
+            predicateType: "https://slsa.dev/provenance/v1",
+            predicate: {
+              buildDefinition: {
+                buildType: "https://actions.github.io/buildtypes/workflow/v1",
+                externalParameters: {workflow: {ref: env.REF, repository: ("https://github.com/" + env.REPO),
+                  path: (env.WORKFLOW | sub("^[^/]+/[^/]+/"; "") | sub("@.*$"; ""))}},
+                internalParameters: {github: {event_name: env.EVENT, repository_id: env.REPO_ID}},
+                resolvedDependencies: [{uri: ("git+https://github.com/" + env.REPO + "@" + env.REF), digest: {gitCommit: env.SHA}}]
+              },
+              runDetails: {
+                builder: {id: "https://github.com/actions/runner/github-hosted"},
+                metadata: {invocationId: env.RUN}
+              }
+            }
+          }' > provenance.json
+          jq . provenance.json
+          echo "provenance=$(jq -c . provenance.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            dist
+            provenance.json
+
+  signing-gate-summary:
+    name: "Signing Gate Summary"
+    needs: [build, sign, verify, provenance]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: "Report: controls, findings, evidence"
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BUILD_STEP: ${{ needs.build.result }}
+          SIGN_STEP: ${{ needs.sign.result }}
+          VERIFY_STEP: ${{ needs.verify.result }}
+          PROV_STEP: ${{ needs.provenance.result }}
+          SIGN_REJECTED: ${{ needs.sign.outputs.rejected }}
+          VERIFY_SIGNATURES: ${{ needs.verify.outputs.signatures }}
+          VERIFY_FILES: ${{ needs.verify.outputs.files }}
+          PROVENANCE: ${{ needs.provenance.outputs.provenance }}
+        run: |
+          set +e
+          python3 .github/scripts/signing_report.py
+          rc=$?
+          [ "$GATE_MODE" = monitor ] || cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          case "$GATE_MODE" in monitor|warning) exit 0 ;; *) exit "$rc" ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: evidence-614
+          path: |
+            report.md
+            signing.json
