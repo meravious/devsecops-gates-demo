@@ -1,0 +1,100 @@
+import json
+import os
+import re
+
+CONTROLS = [
+    ("C-01", "OS command injection (CWE-78)", "78"),
+    ("C-02", "Path traversal (CWE-22)", "22"),
+    ("C-03", "SQL injection (CWE-89)", "89"),
+    ("C-04", "Cross-site scripting (CWE-79)", "79"),
+]
+MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
+
+
+def cwes(result):
+    tags = result.get("extra", {}).get("metadata", {}).get("cwe") or []
+    tags = [tags] if isinstance(tags, str) else tags
+    return {m.group(1) for t in tags if (m := re.match(r"CWE-(\d+):", t))}
+
+
+def suppressed(changed_list):
+    marks = []
+    try:
+        files = [f for f in open(changed_list, encoding="utf-8").read().split() if f.endswith((".py", ".js", ".ts"))]
+    except OSError:
+        return marks
+    for path in files:
+        try:
+            for n, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+                if "nosemgrep" in line:
+                    marks.append(f"{path}:{n}")
+        except OSError:
+            pass
+    return marks
+
+
+def main():
+    mode = os.environ.get("GATE_MODE", "enforce")
+    mode = mode if mode in MODES else "enforce"
+    error = None
+    try:
+        if os.environ.get("SCAN_STEP", "success") != "success":
+            raise RuntimeError(f"scan step {os.environ.get('SCAN_STEP')}")
+        data = json.load(open("semgrep.json", encoding="utf-8"))
+    except Exception as exc:
+        error, data = str(exc), {"results": [], "errors": []}
+
+    gate_cwes = {cwe for _, _, cwe in CONTROLS}
+    locations = {}
+    for r in data.get("results", []):
+        hit = cwes(r) & gate_cwes
+        if hit:
+            loc = locations.setdefault((r["path"], r["start"]["line"]), {"cwes": set(), "rules": set()})
+            loc["cwes"] |= hit
+            loc["rules"].add(r["check_id"].split(".")[-1])
+
+    gate = "FAILED" if error or locations else "PASSED"
+    if error:
+        why = f"Semgrep result missing ({error})"
+    elif locations:
+        why = f"Semgrep found {len(locations)} C-01 to C-04 finding location(s) on lines this change adds"
+    else:
+        why = "Semgrep found no C-01 to C-04 finding on lines this change adds"
+
+    out = [
+        f"## #303 SAST gate (Semgrep): {gate}",
+        f"Mode: **{MODES[mode]}**",
+        f"**Why:** {why}.",
+        f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-303`",
+        "",
+        "| Control | Rule | Result | Findings |",
+        "|---|---|---|---|",
+    ]
+    for control, name, cwe in CONTROLS:
+        n = sum(1 for loc in locations.values() if cwe in loc["cwes"])
+        out.append(f"| {control} | {name} | **{'ERROR' if error else 'FAIL' if n else 'PASS'}** | {n} |")
+    out.append(f"| **Total** | | **{gate}** | **{len(locations)}** |")
+
+    if locations:
+        out += ["", "### Findings"]
+        for (path, line), loc in sorted(locations.items()):
+            controls = ", ".join(c for c, _, cwe in CONTROLS if cwe in loc["cwes"])
+            out.append(f"- {controls} · `{path}:{line}` · {', '.join(sorted(loc['rules']))}")
+    marks = suppressed(os.environ.get("CHANGED", ""))
+    if marks:
+        out += ["", f"Skipped by `nosemgrep` (needs a reviewer): {', '.join(f'`{m}`' for m in marks)}"]
+    if data.get("errors"):
+        out += ["", f"Semgrep scan errors: {len(data['errors'])} (do not block, see semgrep.json)"]
+
+    with open("report.md", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    level = {"enforce": "error", "warning": "warning"}.get(mode)
+    if level:
+        for (path, line), loc in sorted(locations.items()):
+            controls = ", ".join(c for c, _, cwe in CONTROLS if cwe in loc["cwes"])
+            print(f"::{level} file={path},line={line},title=#303 {controls}::Semgrep {', '.join(sorted(loc['rules']))}")
+    raise SystemExit(1 if gate == "FAILED" else 0)
+
+
+if __name__ == "__main__":
+    main()
