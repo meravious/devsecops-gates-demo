@@ -141,6 +141,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       provenance: ${{ steps.slsa.outputs.provenance }}
+      check: ${{ steps.cosign.outputs.check }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -179,12 +180,35 @@ jobs:
           }' > provenance.json
           jq . provenance.json
           echo "provenance=$(jq -c . provenance.json)" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.7
+      - name: "Sign the provenance with a throwaway key, then verify it and every file"
+        id: cosign
+        run: |
+          keys="$RUNNER_TEMP/keys"; mkdir -p "$keys"
+          export COSIGN_PASSWORD=""
+          (cd "$keys" && cosign generate-key-pair > /dev/null)
+          cp "$keys/cosign.pub" provenance.pub
+          cosign sign-blob --yes --key "$keys/cosign.key" --tlog-upload=false \
+            --bundle provenance.sigstore.json provenance.json > /dev/null
+          rm -rf "$keys"
+          if out=$(cosign verify-blob --key provenance.pub --bundle provenance.sigstore.json \
+              --insecure-ignore-tlog=true provenance.json 2>&1); then signature=valid; else signature=invalid; fi
+          detail=$(tail -n 1 <<< "$out")
+          echo "signature $signature: $detail"
+          files=$(jq -r '.subject[] | "\(.digest.sha256)  dist/\(.name)"' provenance.json | { sha256sum -c - 2> /dev/null || true; } \
+            | tee /dev/stderr | sed 's|^dist/||' | jq -Rnc '[inputs | capture("^(?<file>.+): (?<status>.+)$")]')
+          check=$(jq -nc --arg s "$signature" --arg d "$detail" --argjson f "$files" '{signature: $s, detail: $d, files: $f}')
+          echo "check=$check" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: release
           path: |
             dist
             provenance.json
+            provenance.sigstore.json
+            provenance.pub
 
   signing-gate-summary:
     name: "Signing Gate Summary"
@@ -206,6 +230,7 @@ jobs:
           VERIFY_SIGNATURES: ${{ needs.verify.outputs.signatures }}
           VERIFY_FILES: ${{ needs.verify.outputs.files }}
           PROVENANCE: ${{ needs.provenance.outputs.provenance }}
+          PROVENANCE_CHECK: ${{ needs.provenance.outputs.check }}
         run: |
           set +e
           python3 .github/scripts/signing_report.py
