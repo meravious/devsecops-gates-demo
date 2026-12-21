@@ -41,11 +41,10 @@ def main():
         sbom = {}
     components = sbom.get("components") or []
 
-    kev_hits, licenses, total = {}, [], 0
+    kev_hits, licenses = {}, []
     for result in results or []:
         target = result.get("Target", "")
         for vuln in result.get("Vulnerabilities") or []:
-            total += 1
             ids = [vuln["VulnerabilityID"], *(vuln.get("VendorIDs") or [])]
             cve = next((i for i in ids if kev and i in kev), None)
             if cve:
@@ -66,10 +65,6 @@ def main():
     out = [
         f"## #221 SCA gate (Trivy): {gate}",
         f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-221` (trivy.json, sbom.cdx.json, this report)",
-        "",
-        "Scope: the whole codebase, every lockfile. "
-        + (f"Trivy found {total} known vulnerabilities in total; the gate blocks only those in CISA KEV."
-           if results is not None else "No Trivy result to count."),
         *[f"- **Error:** {e}" for e in errors],
         "",
         "| Control | Rule | Result | Findings |",
