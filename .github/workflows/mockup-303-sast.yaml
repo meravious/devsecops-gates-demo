@@ -102,6 +102,7 @@ jobs:
           res() { if [ "$1" = "-" ]; then echo "ERROR (semgrep.json missing)"; elif [ "$1" -gt 0 ]; then echo FAIL; else echo PASS; fi; }
           n1=$(count '^78$'); n2=$(count '^22$'); n3=$(count '^89$'); n4=$(count '^79$')
           total=$(count '^(78|22|89|79)$')
+          sum() { s=0; for x in "$@"; do case "$x" in ""|*[!0-9]*) ;; *) s=$((s + x)) ;; esac; done; echo "$s"; }
           if [ "$total" = "0" ]; then gate=PASSED; else gate=FAILED; fi
           section() {  # control, rule text, cwe regex, note
             n=$(count "$3"); echo "### $1 $2: $(res "$n")"
@@ -129,6 +130,7 @@ jobs:
             echo "| C-02 | Path traversal (CWE-22) | **$(res "$n2")** | $n2 |"
             echo "| C-03 | SQL injection (CWE-89) | **$(res "$n3")** | $n3 |"
             echo "| C-04 | Cross-site scripting (CWE-79) | **$(res "$n4")** | $n4 |"
+            echo "| **Total** | | **$gate** | **$(sum "$n1" "$n2" "$n3" "$n4")** |"
             echo
             echo "Findings are unique rule + file:line (two rule packs can report the same line). The gate counts every raw result: found=${FOUND:-unknown}."
             echo

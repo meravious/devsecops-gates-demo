@@ -154,10 +154,13 @@ def main():
         "| Control | Weakness | CodeQL | SonarQube | Result |",
         "|---|---|---|---|---|",
     ]
+    totals = [0, 0]
     for control, name, cwe in CONTROLS:
         counts = [sum(1 for item in hits if cwe in item["cwes"] and item["tool"] == tool) for tool in tools]
         result = "ERROR" if errors else "FAIL" if sum(counts) else "PASS"
         lines.append(f"| {control} | {name} (CWE-{cwe}) | {counts[0]} | {counts[1]} | **{result}** |")
+        totals = [t + c for t, c in zip(totals, counts)]
+    lines.append(f"| **Total** | | **{totals[0]}** | **{totals[1]}** | **{gate}** |")
 
     for control, name, cwe in CONTROLS:
         selected = [item for item in hits if cwe in item["cwes"]]
