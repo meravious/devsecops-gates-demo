@@ -28,8 +28,8 @@ env:
   KEV_URL: https://raw.githubusercontent.com/cisagov/kev-data/3234e71c4b9d034535d712cf8de6e718bfdea1d8/known_exploited_vulnerabilities.json
 
 jobs:
-  sca:
-    name: SCA Gate (Trivy)
+  trivy-scan:
+    name: "Trivy Scan"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -39,19 +39,39 @@ jobs:
         with:
           version: ${{ env.TRIVY_VERSION }}
           cache: true
-      - name: Scan with Trivy
+      - name: "Trivy: the whole codebase, every lockfile"
         run: |
-          curl -sSfL "$KEV_URL" -o kev.json
           trivy fs --scanners vuln,license --format json --output trivy.json .
           trivy fs --format cyclonedx --output sbom.cdx.json .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scan-221-trivy
+          path: |
+            trivy.json
+            sbom.cdx.json
+
+  sca-gate-summary:
+    name: "SCA Gate Summary"
+    needs: [trivy-scan]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: scan-221-trivy
       - name: "Report: controls, findings, evidence"
-        if: always()
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +e
+          curl -sSfL "$KEV_URL" -o "$RUNNER_TEMP/kev.json" && cp "$RUNNER_TEMP/kev.json" kev.json
           python3 .github/scripts/sca_report.py
           rc=$?
+          rm -f kev.json
           case "$GATE_MODE" in
             monitor) ;;
             warning) cat report.md >> "$GITHUB_STEP_SUMMARY"
@@ -63,8 +83,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
+          name: scan-221-report
+          path: report.md
+      - name: "Evidence: one artifact, evidence-221"
+        if: always()
+        uses: actions/upload-artifact/merge@v7
+        with:
           name: evidence-221
-          path: |
-            trivy.json
-            sbom.cdx.json
-            report.md
+          pattern: scan-221-*
+          delete-merged: true
