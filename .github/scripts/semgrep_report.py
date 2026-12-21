@@ -17,12 +17,12 @@ def cwes(result):
     return {m.group(1) for t in tags if (m := re.match(r"CWE-(\d+):", t))}
 
 
-def source_line(path, number):
+def source_lines(path, start, end):
     try:
         lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
     except OSError:
-        return None
-    return lines[number - 1].rstrip()[:200] if 0 < number <= len(lines) else None
+        return []
+    return [f"{n} | {lines[n - 1].rstrip()[:200]}" for n in range(start, min(end, start + 2) + 1) if 0 < n <= len(lines)]
 
 
 def suppressed(changed_list):
@@ -58,9 +58,10 @@ def main():
     for r in data.get("results", []):
         hit = cwes(r) & gate_cwes
         if hit:
-            loc = locations.setdefault((r["path"], r["start"]["line"]), {"cwes": set(), "rules": set()})
+            loc = locations.setdefault((r["path"], r["start"]["line"]), {"cwes": set(), "rules": set(), "end": 0})
             loc["cwes"] |= hit
             loc["rules"].add(r["check_id"].split(".")[-1])
+            loc["end"] = max(loc["end"], r.get("end", {}).get("line", 0))
 
     gate = "FAILED" if error or locations else "PASSED"
     if error:
@@ -91,9 +92,9 @@ def main():
         out += ["", f"### {control} {name}: FAIL"]
         for (path, line), loc in selected:
             out += [f"#### `{path}:{line}`", f"- Found by: **Semgrep** ({', '.join(sorted(loc['rules']))})"]
-            text = source_line(path, line)
-            if text is not None:
-                out += ["```", f"{line} | {text}", "```"]
+            code = source_lines(path, line, loc["end"])
+            if code:
+                out += ["```", *code, "```"]
     marks = suppressed(os.environ.get("CHANGED", ""))
     if marks:
         out += ["", f"Skipped by `nosemgrep` (needs a reviewer): {', '.join(f'`{m}`' for m in marks)}"]
