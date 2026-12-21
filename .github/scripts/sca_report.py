@@ -72,6 +72,7 @@ def main():
         f"| C-01 | Dependency has a CVE in CISA KEV | **{r1}** | {len(kev_hits)} |",
         f"| C-02 | Restrictive license (Trivy CRITICAL or HIGH) | **{r2}** | {len(licenses)} |",
         f"| C-03 | CycloneDX SBOM generated | **{r3}** | {len(components)} components |",
+        f"| **Total** | | **{gate}** | **{len(kev_hits) + len(licenses) + (0 if components else 1)}** |",
         "",
         f"### C-01 Dependency has a CVE in CISA KEV: {r1}",
     ]
