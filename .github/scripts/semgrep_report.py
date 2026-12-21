@@ -8,70 +8,94 @@ CONTROLS = [
     ("C-03", "SQL injection (CWE-89)", "89"),
     ("C-04", "Cross-site scripting (CWE-79)", "79"),
 ]
+GATE_CWES = {cwe for _, _, cwe in CONTROLS}
 MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
+CODE_LINES = 3
 
 
-def cwes(result):
+def cwes_of(result):
     tags = result.get("extra", {}).get("metadata", {}).get("cwe") or []
-    tags = [tags] if isinstance(tags, str) else tags
-    return {m.group(1) for t in tags if (m := re.match(r"CWE-(\d+):", t))}
+    if isinstance(tags, str):
+        tags = [tags]
+    found = set()
+    for tag in tags:
+        match = re.match(r"CWE-(\d+):", tag)
+        if match:
+            found.add(match.group(1))
+    return found
+
+
+def controls_of(location):
+    return [control for control, _, cwe in CONTROLS if cwe in location["cwes"]]
+
+
+def rules_of(location):
+    return ", ".join(sorted(location["rules"]))
 
 
 def source_lines(path, start, end):
     try:
-        lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().split("\n")
     except OSError:
         return []
-    return [f"{n} | {lines[n - 1].rstrip()[:200]}" for n in range(start, min(end, start + 2) + 1) if 0 < n <= len(lines)]
+    last = min(end, start + CODE_LINES - 1)
+    code = []
+    for number in range(start, last + 1):
+        if 0 < number <= len(lines):
+            code.append(f"{number} | {lines[number - 1].rstrip()[:200]}")
+    return code
 
 
-def suppressed(changed_list):
-    marks = []
+def nosemgrep_marks(changed_list):
     try:
-        files = [f for f in open(changed_list, encoding="utf-8").read().split()
-                 if f.endswith((".py", ".js", ".ts")) and not f.startswith(".github/")]   # Semgrep skips .github/
+        with open(changed_list, encoding="utf-8") as fh:
+            changed = fh.read().split()
     except OSError:
-        return marks
-    for path in files:
+        return []
+    marks = []
+    for path in changed:
+        if not path.endswith((".py", ".js", ".ts")) or path.startswith(".github/"):
+            continue
         try:
-            for n, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
-                if re.search(r"(#|//)\s*nosemgrep", line):
-                    marks.append(f"{path}:{n}")
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for number, line in enumerate(fh, 1):
+                    if re.search(r"(#|//)\s*nosemgrep", line):
+                        marks.append(f"{path}:{number}")
         except OSError:
             pass
     return marks
 
 
-def main():
-    mode = os.environ.get("GATE_MODE", "enforce")
-    mode = mode if mode in MODES else "enforce"
-    error = None
-    try:
-        if os.environ.get("SCAN_STEP", "success") != "success":
-            raise RuntimeError(f"scan step {os.environ.get('SCAN_STEP')}")
-        data = json.load(open("semgrep.json", encoding="utf-8"))
-    except Exception as exc:
-        error, data = str(exc), {"results": [], "errors": []}
+def load_results():
+    if os.environ.get("SCAN_STEP", "success") != "success":
+        raise RuntimeError(f"scan step {os.environ.get('SCAN_STEP')}")
+    with open("semgrep.json", encoding="utf-8") as fh:
+        return json.load(fh)
 
-    gate_cwes = {cwe for _, _, cwe in CONTROLS}
+
+def group_by_location(results):
     locations = {}
-    for r in data.get("results", []):
-        hit = cwes(r) & gate_cwes
-        if hit:
-            loc = locations.setdefault((r["path"], r["start"]["line"]), {"cwes": set(), "rules": set(), "end": 0})
-            loc["cwes"] |= hit
-            loc["rules"].add(r["check_id"].split(".")[-1])
-            loc["end"] = max(loc["end"], r.get("end", {}).get("line", 0))
+    for result in results:
+        hit = cwes_of(result) & GATE_CWES
+        if not hit:
+            continue
+        key = (result["path"], result["start"]["line"])
+        location = locations.setdefault(key, {"cwes": set(), "rules": set(), "end": 0})
+        location["cwes"] |= hit
+        location["rules"].add(result["check_id"].split(".")[-1])
+        location["end"] = max(location["end"], result.get("end", {}).get("line", 0))
+    return dict(sorted(locations.items()))
 
-    gate = "FAILED" if error or locations else "PASSED"
+
+def control_result(error, count):
     if error:
-        why = f"Semgrep result missing ({error})"
-    elif locations:
-        why = f"Semgrep found {len(locations)} C-01 to C-04 finding location(s) on lines this change adds"
-    else:
-        why = "Semgrep found no C-01 to C-04 finding on lines this change adds"
+        return "ERROR"
+    return "FAIL" if count else "PASS"
 
-    out = [
+
+def build_report(mode, gate, why, error, locations, marks, scan_errors):
+    lines = [
         f"## #303 SAST gate (Semgrep): {gate}",
         f"Mode: **{MODES[mode]}**",
         f"**Why:** {why}.",
@@ -81,43 +105,88 @@ def main():
         "|---|---|---|---|",
     ]
     for control, name, cwe in CONTROLS:
-        n = sum(1 for loc in locations.values() if cwe in loc["cwes"])
-        out.append(f"| {control} | {name} | **{'ERROR' if error else 'FAIL' if n else 'PASS'}** | {n} |")
-    out.append(f"| **Total** | | **{gate}** | **{len(locations)}** |")
+        count = sum(1 for location in locations.values() if cwe in location["cwes"])
+        lines.append(f"| {control} | {name} | **{control_result(error, count)}** | {count} |")
+    lines.append(f"| **Total** | | **{gate}** | **{len(locations)}** |")
 
     for control, name, cwe in CONTROLS:
-        selected = [(k, loc) for k, loc in sorted(locations.items()) if cwe in loc["cwes"]]
+        selected = [(key, loc) for key, loc in locations.items() if cwe in loc["cwes"]]
         if not selected:
             continue
-        out += ["", f"### {control} {name}: FAIL"]
-        for (path, line), loc in selected:
-            out += [f"#### `{path}:{line}`", f"- Rule: {', '.join(sorted(loc['rules']))}"]
-            code = source_lines(path, line, loc["end"])
+        lines += ["", f"### {control} {name}: FAIL"]
+        for (path, line), location in selected:
+            lines += [f"#### `{path}:{line}`", f"- Rule: {rules_of(location)}"]
+            code = source_lines(path, line, location["end"])
             if code:
-                out += ["```", *code, "```"]
-    marks = suppressed(os.environ.get("CHANGED", ""))
-    if marks:
-        out += ["", f"Skipped by `nosemgrep` (needs a reviewer): {', '.join(f'`{m}`' for m in marks)}"]
-    if data.get("errors"):
-        out += ["", f"Semgrep scan errors: {len(data['errors'])} (do not block, see the Semgrep Scan log)"]
+                lines += ["```", *code, "```"]
 
+    if marks:
+        listed = ", ".join(f"`{mark}`" for mark in marks)
+        lines += ["", f"Skipped by `nosemgrep` (needs a reviewer): {listed}"]
+    if scan_errors:
+        lines += ["", f"Semgrep scan errors: {scan_errors} (do not block, see the Semgrep Scan log)"]
+    return lines
+
+
+def build_evidence(mode, gate, error, locations, marks, scan_errors):
+    findings = []
+    for (path, line), location in locations.items():
+        findings.append({
+            "controls": controls_of(location),
+            "cwe": [f"CWE-{cwe}" for cwe in sorted(location["cwes"])],
+            "file": path,
+            "line": line,
+            "rules": sorted(location["rules"]),
+            "code": source_lines(path, line, location["end"]),
+        })
+    return {
+        "gate": gate,
+        "mode": MODES[mode],
+        "error": error,
+        "total": len(findings),
+        "findings": findings,
+        "skipped_by_nosemgrep": marks,
+        "scan_errors": scan_errors,
+    }
+
+
+def main():
+    mode = os.environ.get("GATE_MODE", "enforce")
+    if mode not in MODES:
+        mode = "enforce"
+
+    error = None
+    try:
+        data = load_results()
+    except Exception as exc:
+        error, data = str(exc), {"results": [], "errors": []}
+
+    locations = group_by_location(data.get("results", []))
+    marks = nosemgrep_marks(os.environ.get("CHANGED", ""))
+    scan_errors = len(data.get("errors", []))
+
+    gate = "FAILED" if error or locations else "PASSED"
+    if error:
+        why = f"Semgrep result missing ({error})"
+    elif locations:
+        why = f"Semgrep found {len(locations)} C-01 to C-04 finding location(s) on lines this change adds"
+    else:
+        why = "Semgrep found no C-01 to C-04 finding on lines this change adds"
+
+    report = build_report(mode, gate, why, error, locations, marks, scan_errors)
     with open("report.md", "w", encoding="utf-8") as fh:
-        fh.write("\n".join(out) + "\n")
-    findings = [{
-        "controls": [c for c, _, cwe in CONTROLS if cwe in loc["cwes"]],
-        "cwe": [f"CWE-{c}" for c in sorted(loc["cwes"])],
-        "file": path, "line": line, "rules": sorted(loc["rules"]),
-        "code": source_lines(path, line, loc["end"]),
-    } for (path, line), loc in sorted(locations.items())]
+        fh.write("\n".join(report) + "\n")
+
+    evidence = build_evidence(mode, gate, error, locations, marks, scan_errors)
     with open("findings.json", "w", encoding="utf-8") as fh:
-        json.dump({"gate": gate, "mode": MODES[mode], "error": error, "total": len(findings),
-                   "findings": findings, "skipped_by_nosemgrep": marks,
-                   "scan_errors": len(data.get("errors", []))}, fh, indent=2)
+        json.dump(evidence, fh, indent=2)
+
     level = {"enforce": "error", "warning": "warning"}.get(mode)
     if level:
-        for (path, line), loc in sorted(locations.items()):
-            controls = ", ".join(c for c, _, cwe in CONTROLS if cwe in loc["cwes"])
-            print(f"::{level} file={path},line={line},title=#303 {controls}::Semgrep {', '.join(sorted(loc['rules']))}")
+        for (path, line), location in locations.items():
+            controls = ", ".join(controls_of(location))
+            print(f"::{level} file={path},line={line},title=#303 {controls}::Semgrep {rules_of(location)}")
+
     raise SystemExit(1 if gate == "FAILED" else 0)
 
 
