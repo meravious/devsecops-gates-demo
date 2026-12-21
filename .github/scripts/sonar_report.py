@@ -25,7 +25,7 @@ def base_commit():
         base = os.environ.get("BEFORE", "")
     if base and git("cat-file", "-t", base).strip() == "commit":
         return base
-    return ""
+    return git("merge-base", "origin/main", "HEAD").strip()   # manual run or new branch: the branch's own changes
 
 
 def added_lines(base):
@@ -79,14 +79,16 @@ def main():
     if base:
         added = added_lines(base)
         findings = [f for f in findings if (f["path"], f["line"]) in added]
+    elif not error:
+        error = "no base commit to compare with"
     gate_cwes = {cwe for _, _, cwe in CONTROLS}
     hits = sorted((f for f in findings if f["cwes"] & gate_cwes), key=lambda f: (f["path"], f["line"]))
     other = sorted((f for f in findings if not f["cwes"] & gate_cwes), key=lambda f: (f["path"], f["line"]))
 
     gate = "FAILED" if error or hits else "PASSED"
-    where = "on lines this change adds" if base else "in the whole tree"
+    where = "on lines this change adds"
     if error:
-        why = f"SonarQube scan result missing ({error})"
+        why = f"SonarQube result could not be checked ({error})"
     elif hits:
         why = f"SonarQube found {len(hits)} C-01 to C-04 finding(s) {where}"
     else:

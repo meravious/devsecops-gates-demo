@@ -25,9 +25,11 @@ permissions:
 env:
   GATE_MODE: ${{ inputs.mode || 'enforce' }}
 
+# Sonar scans the tree for context; the gate counts only findings on lines this PR or push adds
+# (manual run or new branch: the branch's own changes since it left main).
 jobs:
-  sast-gate:
-    name: SAST Gate (SonarQube Community)
+  sonar-scan:
+    name: "SonarQube Scan"
     runs-on: ubuntu-latest
     services:
       sonarqube:
@@ -39,11 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
       - name: Scan with SonarQube
-        id: scan
-        continue-on-error: true
         run: |
           host=http://localhost:9000
           for i in $(seq 1 60); do
@@ -73,12 +72,32 @@ jobs:
           for cwe in 78 22 89 79; do
             curl -sf -u "$tok:" "$host/api/rules/search?cwe=$cwe&f=name&ps=500" | jq -r --arg cwe "$cwe" '.rules[].key + " " + $cwe'
           done > sonar/rule-cwe.txt
+          echo "Issues: $(jq '.issues | length' sonar/issues.json), hotspots: $(jq '.hotspots | length' sonar/hotspots.json)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scan-303-sonar
+          path: sonar/
+
+  sast-gate-summary:
+    name: "SAST Gate Summary"
+    needs: [sonar-scan]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0               # the report compares with the base commit
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: scan-303-sonar
+          path: sonar
       - name: "Report: result, why, controls, finding locations"
-        if: always()
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-          SCAN_STEP: ${{ steps.scan.outcome }}
+          SCAN_STEP: ${{ needs.sonar-scan.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +e
@@ -90,7 +109,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
+          name: scan-303-report
+          path: report.md
+      - name: "Evidence: one artifact, evidence-303"
+        if: always()
+        uses: actions/upload-artifact/merge@v7
+        with:
           name: evidence-303
-          path: |
-            report.md
-            sonar/
+          pattern: scan-303-*
+          delete-merged: true

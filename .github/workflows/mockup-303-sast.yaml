@@ -51,7 +51,8 @@ jobs:
           fetch-depth: 0               # Semgrep needs the base commit for --baseline-commit
           persist-credentials: false
       # Scope: what this PR or push adds. A PR run checks out the merge commit, whose first parent is main;
-      # a push compares with the commit before the push. No base (manual run, new branch): whole tree.
+      # a push compares with the commit before the push. Manual run or new branch: the branch's own
+      # commits since it left main (merge-base). The PR's changes only, never the whole tree.
       # The file list stays outside the checkout: --baseline-commit needs a clean work tree.
       - name: "Scope: this PR's or push's own changes"
         id: scope
@@ -63,7 +64,7 @@ jobs:
             push) base="$BEFORE" ;;
             *) base="" ;;
           esac
-          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=$(git merge-base origin/main HEAD)
           if [ -n "$base" ]; then
             git diff --name-only --diff-filter=d "$base" HEAD > "$RUNNER_TEMP/changed.txt"; scope="findings added since ${base:0:7}"
           else
