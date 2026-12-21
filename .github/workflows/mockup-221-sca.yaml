@@ -19,7 +19,7 @@ jobs:
     name: SCA Gate (Trivy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
@@ -42,7 +42,7 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           cat report.md
           exit $rc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: evidence-221
