@@ -99,8 +99,9 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - uses: actions/checkout@v7      # the report reads the nosemgrep marks in the changed files
+      - uses: actions/checkout@v7      # the report reads the nosemgrep marks and blames each finding line
         with:
+          fetch-depth: 0               # git blame names the commit that added each finding
           persist-credentials: false
       - name: "Report: result, why, controls, finding locations"
         env:

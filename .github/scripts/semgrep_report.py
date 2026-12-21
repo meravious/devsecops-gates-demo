@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 
 CONTROLS = [
     ("C-01", "OS command injection (CWE-78)", "78"),
@@ -23,6 +24,17 @@ def source_lines(path, start, end):
     except OSError:
         return []
     return [f"{n} | {lines[n - 1].rstrip()[:200]}" for n in range(start, min(end, start + 2) + 1) if 0 < n <= len(lines)]
+
+
+def commit_of(path, number):
+    """The commit that added this line (git blame; the gate job checks out full history)."""
+    try:
+        out = subprocess.run(["git", "blame", "--porcelain", "-L", f"{number},{number}", "HEAD", "--", path],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = out.split(" ", 1)[0] if out else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
 def suppressed(changed_list):
@@ -63,6 +75,9 @@ def main():
             loc["rules"].add(r["check_id"].split(".")[-1])
             loc["end"] = max(loc["end"], r.get("end", {}).get("line", 0))
 
+    for (path, line), loc in locations.items():
+        loc["commit"] = commit_of(path, line)
+
     gate = "FAILED" if error or locations else "PASSED"
     if error:
         why = f"Semgrep result missing ({error})"
@@ -92,6 +107,8 @@ def main():
         out += ["", f"### {control} {name}: FAIL"]
         for (path, line), loc in selected:
             out += [f"#### `{path}:{line}`", f"- Rule: {', '.join(sorted(loc['rules']))}"]
+            if loc["commit"]:
+                out.append(f"- Commit: `{loc['commit'][:7]}`")
             code = source_lines(path, line, loc["end"])
             if code:
                 out += ["```", *code, "```"]
@@ -106,7 +123,7 @@ def main():
     findings = [{
         "controls": [c for c, _, cwe in CONTROLS if cwe in loc["cwes"]],
         "cwe": [f"CWE-{c}" for c in sorted(loc["cwes"])],
-        "file": path, "line": line, "rules": sorted(loc["rules"]),
+        "file": path, "line": line, "commit": loc["commit"], "rules": sorted(loc["rules"]),
         "code": source_lines(path, line, loc["end"]),
     } for (path, line), loc in sorted(locations.items())]
     with open("findings.json", "w", encoding="utf-8") as fh:
