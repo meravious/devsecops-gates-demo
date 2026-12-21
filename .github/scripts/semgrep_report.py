@@ -20,13 +20,14 @@ def cwes(result):
 def suppressed(changed_list):
     marks = []
     try:
-        files = [f for f in open(changed_list, encoding="utf-8").read().split() if f.endswith((".py", ".js", ".ts"))]
+        files = [f for f in open(changed_list, encoding="utf-8").read().split()
+                 if f.endswith((".py", ".js", ".ts")) and not f.startswith(".github/")]   # Semgrep skips .github/
     except OSError:
         return marks
     for path in files:
         try:
             for n, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
-                if "nosemgrep" in line:
+                if re.search(r"(#|//)\s*nosemgrep", line):
                     marks.append(f"{path}:{n}")
         except OSError:
             pass
