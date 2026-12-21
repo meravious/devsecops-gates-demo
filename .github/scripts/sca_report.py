@@ -15,7 +15,8 @@ def evidence(path, name, version=""):
             lines = fh.read().split("\n")
     except OSError:
         return []
-    hits = [n for n, line in enumerate(lines, 1) if name in line and version in line]
+    hits = [n for n, line in enumerate(lines, 1)
+            if name in line and version in line and not line.lstrip().startswith(("#", "//"))]
     if not hits:  # package-lock.json: the name on one line, the version a line or two below
         first = next((n for n, line in enumerate(lines, 1) if name in line), None)
         hits = list(range(first, min(first + 3, len(lines)) + 1)) if first else []
