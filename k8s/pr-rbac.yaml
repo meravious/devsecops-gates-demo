@@ -1,0 +1,23 @@
+# Test fixture for the #205 mock-up, added in PR #8's own commit: should FAIL (I-04). Never applied.
+# Copied from test PR #1 (k8s/rbac.yaml), so the scan of this PR's changes sees it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pr-ci-bot-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: ci-bot
+    namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pr-everything
+rules:
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["*"]

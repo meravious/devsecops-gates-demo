@@ -1,0 +1,17 @@
+# Test fixture for the #205 mock-up, added in PR #8's own commit: should FAIL (I-03). Never applied.
+# Copied from test PR #1 (k8s/bad-pod.yaml), so the scan of this PR's changes sees it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pr-bad-pod
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - { name: host-etc, mountPath: /host-etc }
+  volumes:
+    - name: host-etc
+      hostPath: { path: /etc }
