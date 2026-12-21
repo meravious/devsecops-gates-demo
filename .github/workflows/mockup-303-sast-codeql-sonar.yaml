@@ -1,0 +1,118 @@
+name: SAST Gate Pipeline (CodeQL and SonarQube Community)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    name: CodeQL Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: python, javascript-typescript
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: codeql
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeql-sarif
+          path: codeql/*.sarif
+
+  sonarqube:
+    name: SonarQube Community Scan
+    runs-on: ubuntu-latest
+    services:
+      sonarqube:
+        image: sonarqube:community
+        ports:
+          - 9000:9000
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan with SonarQube
+        run: |
+          host=http://localhost:9000
+          for i in $(seq 1 60); do
+            curl -s "$host/api/system/status" | grep -q '"UP"' && break
+            sleep 5
+          done
+          pw="Aa1!$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          curl -sf -u admin:admin -X POST "$host/api/users/change_password" \
+            -d login=admin -d previousPassword=admin --data-urlencode "password=$pw"
+          tok=$(curl -sf -u "admin:$pw" -X POST "$host/api/user_tokens/generate" -d name=ci | jq -r .token)
+          echo "::add-mask::$tok"
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
+            -e SONAR_HOST_URL="$host" -e SONAR_TOKEN="$tok" -e SONAR_USER_HOME=/tmp/sonar \
+            -v "$GITHUB_WORKSPACE:/usr/src" sonarsource/sonar-scanner-cli \
+            -Dsonar.projectKey=pr -Dsonar.sources=. -Dsonar.exclusions=".github/**" \
+            -Dsonar.java.binaries=/tmp -Dsonar.scm.disabled=true -Dsonar.working.directory=/tmp/scannerwork
+          for i in $(seq 1 100); do
+            status=$(curl -sf -u "$tok:" "$host/api/ce/activity_status")
+            [ "$(echo "$status" | jq '.pending + .inProgress')" = 0 ] && break
+            sleep 3
+          done
+          [ "$(echo "$status" | jq '.pending + .inProgress + .failing')" = 0 ]
+          mkdir sonar
+          curl -sf -u "$tok:" "$host/api/issues/search?componentKeys=pr&impactSoftwareQualities=SECURITY&ps=500" > sonar/issues.json
+          curl -sf -u "$tok:" "$host/api/hotspots/search?project=pr&ps=500" > sonar/hotspots.json
+          for cwe in 78 22 89 79; do
+            curl -sf -u "$tok:" "$host/api/rules/search?cwe=$cwe&f=name&ps=500" | jq -r --arg cwe "$cwe" '.rules[].key + " " + $cwe'
+          done > sonar/rule-cwe.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sonar-results
+          path: sonar
+
+  gate:
+    name: SAST Gate
+    needs: [codeql, sonarqube]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: "Report: controls, findings, evidence"
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          CODEQL_JOB: ${{ needs.codeql.result }}
+          SONAR_JOB: ${{ needs.sonarqube.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          python3 .github/scripts/sast_report.py
+          rc=$?
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-303
+          path: report.md
