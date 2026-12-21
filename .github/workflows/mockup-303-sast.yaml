@@ -7,6 +7,8 @@
 #   - reviewed false positives are marked "# nosemgrep" in the code; the report lists every such mark,
 #     so a reviewer sees each one (protect them with CODEOWNERS in a real repo)
 #   - a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence
+#   - .github/ is not scanned: Semgrep cannot fully parse the workflow YAML (PartialParsing errors);
+#     the gate covers application code
 # CHANGE (owner, 2026-12-17): the gate counts only findings this PR or push adds. Semgrep runs with
 #   --baseline-commit, so a finding that is already on main is not reported again. #221 SCA is the one
 #   gate that scans the whole codebase.
@@ -65,7 +67,7 @@ jobs:
         run: |
           semgrep scan --metrics=off --json --output "$RUNNER_TEMP/semgrep.json" \
             --config p/python --config p/javascript --config p/owasp-top-ten \
-            --config .github/semgrep/ ${BASE:+--baseline-commit "$BASE"} .
+            --config .github/semgrep/ --exclude .github ${BASE:+--baseline-commit "$BASE"} .
           mv "$RUNNER_TEMP/semgrep.json" semgrep.json
       - name: Count C-01 to C-04 findings
         id: count
