@@ -118,5 +118,5 @@ jobs:
           GATE: ${{ steps.report.outputs.gate }}
           FOUND: ${{ steps.report.outputs.found }}
         run: |
-          echo "SAST Gate (SonarQube): ${GATE:-ERROR}, C-01 to C-03 findings: ${FOUND:-unknown}"
+          echo "SAST Gate (SonarQube): ${GATE:-ERROR}, C-01 to C-04 findings: ${FOUND:-unknown}"
           [ "$GATE" = PASSED ]

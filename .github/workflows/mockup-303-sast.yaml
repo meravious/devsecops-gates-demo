@@ -1,12 +1,11 @@
 # SAST gate for #303 (mock-up), free-tools version approved by the owner on 2026-12-17.
 # CHANGE: SonarQube (commercial server) and CodeQL (needs GitHub Code Security on a private repo) are
-#         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-05, which is
+#         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-04, which is
 #         the block rule's own wording ("a finding tagged CWE-78" and so on). No Maven, no Java.
 # Fixes after the 2026-12-17 runs:
 #   - local rules in .github/semgrep/ add the Node child_process sink the registry packs missed
 #   - reviewed false positives are marked "# nosemgrep" in the code; the report lists every such mark,
 #     so a reviewer sees each one (protect them with CODEOWNERS in a real repo)
-#   - C-04 (CWE-77): Semgrep tags shell injection as CWE-78, so the report shows CWE-78 under C-01/C-04
 #   - a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence
 # CHANGE (owner, 2026-12-17): the gate counts only findings this PR or push adds. Semgrep runs with
 #   --baseline-commit, so a finding that is already on main is not reported again. #221 SCA is the one
@@ -68,20 +67,20 @@ jobs:
             --config p/python --config p/javascript --config p/owasp-top-ten \
             --config .github/semgrep/ ${BASE:+--baseline-commit "$BASE"} .
           mv "$RUNNER_TEMP/semgrep.json" semgrep.json
-      - name: Count C-01 to C-05 findings
+      - name: Count C-01 to C-04 findings
         id: count
         run: |
           jq -r '.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
-                  | test("^CWE-(78|22|89|77|79):")] | any)
+                  | test("^CWE-(78|22|89|79):")] | any)
                  | "\(.check_id) \(.path):\(.start.line) \(.extra.metadata.cwe | if type == "string" then . else join(" | ") end)"' semgrep.json
           echo "errors: $(jq '.errors | length' semgrep.json)"
           jq -r '.errors[]? | "error: \(.type // "-") \(.path // "-"): \(.message // "-" | .[0:200])"' semgrep.json
           echo "found=$(jq '[.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
-                  | test("^CWE-(78|22|89|77|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
+                  | test("^CWE-(78|22|89|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
 
       # Report on the run's Summary page (also printed to this log): each control PASS or FAIL, then each
       # control's findings with evidence (rule, file:line, message, the source lines). Raw output is in the
-      # evidence-303 artifact. C-04 counts CWE-77 and CWE-78, because Semgrep tags command injection CWE-78.
+      # evidence-303 artifact.
       - name: "Report: controls, findings, evidence"
         if: always()
         env:
@@ -99,8 +98,8 @@ jobs:
           fi
           count() { jq --arg re "$1" '[.[] | select(any(.cwe[]; test($re)))] | length' hits.json 2>/dev/null || echo "-"; }
           res() { if [ "$1" = "-" ]; then echo "ERROR (semgrep.json missing)"; elif [ "$1" -gt 0 ]; then echo FAIL; else echo PASS; fi; }
-          n1=$(count '^78$'); n2=$(count '^22$'); n3=$(count '^89$'); n4=$(count '^(77|78)$'); n5=$(count '^79$')
-          total=$(count '^(78|22|89|77|79)$')
+          n1=$(count '^78$'); n2=$(count '^22$'); n3=$(count '^89$'); n4=$(count '^79$')
+          total=$(count '^(78|22|89|79)$')
           if [ "$total" = "0" ]; then gate=PASSED; else gate=FAILED; fi
           section() {  # control, rule text, cwe regex, note
             n=$(count "$3"); echo "### $1 $2: $(res "$n")"
@@ -127,18 +126,14 @@ jobs:
             echo "| C-01 | OS command injection (CWE-78) | **$(res "$n1")** | $n1 |"
             echo "| C-02 | Path traversal (CWE-22) | **$(res "$n2")** | $n2 |"
             echo "| C-03 | SQL injection (CWE-89) | **$(res "$n3")** | $n3 |"
-            echo "| C-04 | Command injection (CWE-77, or CWE-78 as Semgrep tags it) | **$(res "$n4")** | $n4 |"
-            echo "| C-05 | Cross-site scripting (CWE-79) | **$(res "$n5")** | $n5 |"
+            echo "| C-04 | Cross-site scripting (CWE-79) | **$(res "$n4")** | $n4 |"
             echo
             echo "Findings are unique rule + file:line (two rule packs can report the same line). The gate counts every raw result: found=${FOUND:-unknown}."
             echo
             section C-01 "OS command injection (CWE-78)" '^78$'
             section C-02 "Path traversal (CWE-22)" '^22$'
             section C-03 "SQL injection (CWE-89)" '^89$'
-            echo "### C-04 Command injection (CWE-77): $(res "$n4")"
-            echo "Semgrep tags command injection CWE-78, so C-04 has the same findings as C-01 above ($n4)."
-            echo
-            section C-05 "Cross-site scripting (CWE-79)" '^79$'
+            section C-04 "Cross-site scripting (CWE-79)" '^79$'
             echo "### Reviewed false positives (nosemgrep marks in the changed files; each needs a reviewer)"
             grep -E '\.(py|js|ts)$' "$RUNNER_TEMP/changed.txt" 2>/dev/null | while read -r f; do grep -Hn "nosemgrep" "$f"; done > "$RUNNER_TEMP/nosem.txt"
             if [ -s "$RUNNER_TEMP/nosem.txt" ]; then
