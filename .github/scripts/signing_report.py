@@ -3,7 +3,7 @@ import os
 
 CONTROLS = [
     ("S-01", "Each Windows executable and installer is signed"),
-    ("S-02", "Release has SLSA provenance with a SHA-256 for each file"),
+    ("S-02", "Release has signed SLSA provenance with a SHA-256 for each file"),
 ]
 JOBS = {"BUILD_STEP": "Build", "SIGN_STEP": "Mock Signing Service", "VERIFY_STEP": "Verify Signatures",
         "PROV_STEP": "Provenance"}
@@ -62,10 +62,25 @@ def s01_findings(signatures, rejected, vendors):
     return findings, None
 
 
-def s02_findings(provenance, files):
+def signature_findings(check):
+    if check is None:
+        return [{"file": "provenance.json", "problem": "no signature check for the provenance",
+                 "detail": "the Provenance job gave no signature result"}]
+    findings = []
+    if check.get("signature") != "valid":
+        findings.append({"file": "provenance.json", "problem": "provenance signature is not valid",
+                         "detail": check.get("detail") or "cosign verify-blob failed"})
+    for item in check.get("files") or []:
+        if item.get("status") != "OK":
+            findings.append({"file": item.get("file"), "problem": "file does not match the signed provenance",
+                             "detail": item.get("status")})
+    return findings
+
+
+def s02_findings(provenance, files, check):
     if provenance is None:
         return [], "no provenance for the release"
-    findings = []
+    findings = signature_findings(check)
     predicate = provenance.get("predicate") or {}
     if provenance.get("predicateType") != SLSA_V1:
         findings.append({"file": "provenance.json", "problem": "not SLSA provenance v1",
@@ -119,6 +134,7 @@ def main():
     files = env_json("VERIFY_FILES") or []
     rejected = env_json("SIGN_REJECTED") or []
     provenance = env_json("PROVENANCE")
+    check = env_json("PROVENANCE_CHECK")
     errors = job_errors()
     by_control = {"S-01": [], "S-02": []}
 
@@ -127,7 +143,7 @@ def main():
         if error:
             errors["S-01"] = error
     if "S-02" not in errors:
-        by_control["S-02"], error = s02_findings(provenance, files)
+        by_control["S-02"], error = s02_findings(provenance, files, check)
         if error:
             errors["S-02"] = error
     for control in by_control:
@@ -146,7 +162,7 @@ def main():
     elif findings:
         why = f"{len(findings)} finding(s) in this release"
     else:
-        why = "every executable and installer is signed and the provenance covers every file"
+        why = "every executable and installer is signed, and the signed provenance covers every file"
 
     lines = [
         f"## #614 Signing gate: {gate}",
@@ -174,6 +190,7 @@ def main():
         "rejected_by_signing_service": rejected,
         "files": files,
         "provenance": provenance,
+        "provenance_check": check,
     }
     with open("signing.json", "w", encoding="utf-8") as fh:
         json.dump(evidence, fh, indent=2)
