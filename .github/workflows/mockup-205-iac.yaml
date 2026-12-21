@@ -68,6 +68,7 @@ jobs:
         id: scan
         run: |
           (cd "$RUNNER_TEMP/scope" && trivy config --misconfig-scanners terraform,cloudformation,kubernetes,helm \
+            --config-check "$GITHUB_WORKSPACE/.github/trivy" --check-namespaces user \
             --format json --output "$RUNNER_TEMP/trivy.json" .)
           results=$(jq -c '[.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
             | {file: $t, id: (.ID // .AVDID), title: .Title, message: .Message, severity: .Severity,

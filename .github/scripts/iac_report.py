@@ -3,17 +3,14 @@ import os
 import re
 
 CONTROLS = [
-    ("I-01", 'IAM policy grants "*" on "*"', ["AWS-0057"]),
+    ("I-01", 'IAM policy grants "*" on "*"', ["GATE-0001"]),
     ("I-02", "SSH or RDP open to the internet", ["AWS-0107", "AWS-0105"]),
     ("I-03", "Pod breaks Pod Security Standards Baseline",
      ["KSV-0017", "KSV-0103", "KSV-0009", "KSV-0010", "KSV-0008", "KSV-0023", "KSV-0022"]),
     ("I-04", "cluster-admin binding or wildcard RBAC", ["KSV-0111", "KSV-0044"]),
 ]
-ADMIN_PORTS = (22, 3389)
 MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
 LEVELS = {"enforce": "error", "warning": "warning", "monitor": None}
-WILDCARD_ACTION = re.compile(r'(?i)\bactions?"?\s*[=:]\s*\[?\s*"\*"')
-WILDCARD_RESOURCE = re.compile(r'(?i)\bresources?"?\s*[=:]\s*\[?\s*"\*"')
 
 
 def norm(check_id):
@@ -35,51 +32,6 @@ def read_lines(path):
         return []
 
 
-def enclosing_blocks(lines, line):
-    stack, blocks = [], []
-    for number, text in enumerate(lines, 1):
-        for char in text:
-            if char == "{":
-                stack.append(number)
-            elif char == "}" and stack:
-                start = stack.pop()
-                if start <= line <= number:
-                    blocks.append((start, number))
-    return sorted(blocks, key=lambda block: block[1] - block[0])
-
-
-def block_texts(finding):
-    lines = read_lines(finding["file"])
-    if not finding["file"].endswith(".tf"):
-        return ["\n".join(lines)] if lines else []
-    return ["\n".join(lines[start - 1:end]) for start, end in enclosing_blocks(lines, finding["start"])]
-
-
-def grants_all(finding):
-    return any(WILDCARD_ACTION.search(text) and WILDCARD_RESOURCE.search(text) for text in block_texts(finding))
-
-
-def open_ports(finding):
-    texts = block_texts(finding)
-    if not texts:
-        return "ports unknown"
-    fields = dict(re.findall(r'(?m)^\s*(from_port|to_port|protocol)\s*=\s*"?(-?\w+)"?', texts[0]))
-    if fields.get("protocol") in ("-1", "all") or "from_port" not in fields:
-        return "all ports"
-    low, high = int(fields["from_port"]), int(fields.get("to_port", fields["from_port"]))
-    hits = [str(port) for port in ADMIN_PORTS if low <= port <= high]
-    return "port " + ", ".join(hits) if hits else None
-
-
-def in_control(control, finding):
-    if control == "I-01":
-        return grants_all(finding)
-    if control == "I-02":
-        finding["ports"] = open_ports(finding)
-        return finding["ports"] is not None
-    return True
-
-
 def load_scan():
     step = os.environ.get("IAC_STEP", "success")
     if step != "success":
@@ -98,7 +50,7 @@ def split_by_control(results):
     other = []
     for finding in results:
         control = next((c for c, _, ids in CONTROLS if norm(finding["id"]) in {norm(i) for i in ids}), None)
-        if control and in_control(control, finding):
+        if control:
             by_control[control].append(dict(finding, control=control))
         else:
             other.append(finding)
@@ -126,7 +78,7 @@ def control_section(control, name, result, findings):
         ]
         if finding.get("resource"):
             out.append(f"- Resource: `{finding['resource']}`")
-        out.append(f"- Trivy: {finding['message']}" + (f" ({finding['ports']})" if finding.get("ports") else ""))
+        out.append(f"- Trivy: {finding['message']}")
         code = code_lines(finding)
         if code:
             out += ["```" + ("hcl" if finding["file"].endswith(".tf") else "yaml"), *code, "```"]
