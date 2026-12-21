@@ -6,11 +6,24 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
 
 permissions:
   contents: read
 
 env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
   TRIVY_VERSION: v0.77.0
   KEV_URL: https://raw.githubusercontent.com/cisagov/kev-data/3234e71c4b9d034535d712cf8de6e718bfdea1d8/known_exploited_vulnerabilities.json
 
@@ -39,9 +52,14 @@ jobs:
           set +e
           python3 .github/scripts/sca_report.py
           rc=$?
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          case "$GATE_MODE" in
+            monitor) ;;
+            warning) cat report.md >> "$GITHUB_STEP_SUMMARY"
+                     [ "$rc" = 0 ] || echo "::warning title=#221 SCA gate::Controls failed in warning mode; the merge is not blocked" ;;
+            *) cat report.md >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
           cat report.md
-          exit $rc
+          case "$GATE_MODE" in monitor|warning) exit 0 ;; *) exit "$rc" ;; esac
       - uses: actions/upload-artifact@v7
         if: always()
         with:

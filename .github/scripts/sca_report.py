@@ -4,6 +4,19 @@ import os
 RESTRICTIVE = {"CRITICAL", "HIGH"}  # Trivy license severity: forbidden = CRITICAL, restricted = HIGH
 
 
+MODES = {
+    "enforce": "A failed control blocks the merge.",
+    "warning": "The gate reports but does not block the merge.",
+    "monitor": "Report only, in the evidence artifact; the gate does not block the merge.",
+}
+
+
+def mode_line():
+    mode = os.environ.get("GATE_MODE", "enforce")
+    note = MODES.get(mode, f"Unknown mode, so the gate enforces. {MODES['enforce']}")
+    return f"Mode: **{mode}**. {note}"
+
+
 def load(path):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
@@ -64,6 +77,7 @@ def main():
 
     out = [
         f"## #221 SCA gate (Trivy): {gate}",
+        mode_line(),
         f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-221` (trivy.json, sbom.cdx.json, this report)",
         *[f"- **Error:** {e}" for e in errors],
         "",
