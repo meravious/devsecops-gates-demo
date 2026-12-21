@@ -15,11 +15,7 @@ GITLEAKS_RULES = {
     "private-key": "C-03",
 }
 TRUFFLEHOG_DETECTORS = [("aws", "C-01"), ("azure", "C-01"), ("github", "C-02"), ("npm", "C-02"), ("privatekey", "C-03")]
-MODES = {
-    "enforce": "A failed control blocks the merge.",
-    "warning": "The gate reports but does not block the merge.",
-    "monitor": "Report only, in the evidence artifact; the gate does not block the merge.",
-}
+MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
 
 
 def gitleaks_hits(path):
@@ -86,16 +82,17 @@ def masked_line(path, number):
 
 def main():
     mode = os.environ.get("GATE_MODE", "enforce")
-    note = MODES.get(mode, f"Unknown mode, so the gate enforces. {MODES['enforce']}")
+    if mode not in MODES:
+        mode = "enforce"
     sources = {
-        "Gitleaks": (gitleaks_hits, "results/gitleaks/results.sarif", "GITLEAKS_JOB"),
-        "TruffleHog": (trufflehog_hits, "results/trufflehog/trufflehog.json", "TRUFFLEHOG_JOB"),
+        "Gitleaks": (gitleaks_hits, "gitleaks.sarif", "GITLEAKS_STEP"),
+        "TruffleHog": (trufflehog_hits, "trufflehog.json", "TRUFFLEHOG_STEP"),
     }
     hits, errors = [], []
     for tool, (load, path, job) in sources.items():
         try:
             if os.environ.get(job, "success") != "success":
-                raise RuntimeError(f"scan job {os.environ.get(job)}")
+                raise RuntimeError(f"scan step {os.environ.get(job)}")
             hits += load(path)
         except Exception as error:
             errors.append(f"{tool} ({error})")
@@ -114,10 +111,9 @@ def main():
         controls.append(("other", "Other secret rule"))
     lines = [
         f"## #301 Secrets gate: {gate}",
-        f"Mode: **{mode}**. {note}",
+        f"Mode: **{MODES[mode]}**",
         f"**Why:** {why}.",
-        f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifacts `evidence-301` (report.md, secrets.json), "
-        "`gitleaks` (results.sarif), `trufflehog` (trufflehog.json). Values are masked.",
+        f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-301`. Values are masked.",
         "",
         "| Control | Rule | Result | Findings | Gitleaks | TruffleHog |",
         "|---|---|---|---|---|---|",
@@ -155,6 +151,12 @@ def main():
             "findings": [dict(f, tools={t: sorted(r) for t, r in f["tools"].items()}, commits=sorted(f["commits"]))
                          for f in findings],
         }, fh, indent=2)
+    level = {"enforce": "error", "warning": "warning"}.get(mode)
+    if level:
+        for f in findings:
+            found_by = ", ".join(f"{tool} {', '.join(sorted(rules))}" for tool, rules in sorted(f["tools"].items()))
+            print(f"::{level} file={f['file']},line={f['line']},title=#301 {f['control']} secret found::"
+                  f"Found by {found_by}. Remove it and rotate the credential.")
     raise SystemExit(1 if gate == "FAILED" else 0)
 
 
