@@ -65,6 +65,11 @@ def merge(hits):
     return sorted(findings.values(), key=lambda f: (f["control"], f["file"], f["line"]))
 
 
+def found_by(finding):
+    tools = set(finding["tools"])
+    return "Both" if len(tools) > 1 else f"{tools.pop()} only"
+
+
 def masked_line(path, number):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -115,17 +120,18 @@ def main():
         f"**Why:** {why}.",
         f"Run: {os.environ.get('RUN_URL', '')} · Evidence: artifact `evidence-301`. Values are masked.",
         "",
-        "| Control | Rule | Result | Findings | Gitleaks | TruffleHog |",
-        "|---|---|---|---|---|---|",
+        "| Control | Rule | Result | Findings | Both | Gitleaks only | TruffleHog only |",
+        "|---|---|---|---|---|---|---|",
     ]
-    totals = [0, 0, 0]
+    columns = ["Both", "Gitleaks only", "TruffleHog only"]
+    totals = [0, 0, 0, 0]
     for control, name in controls:
         selected = [f for f in findings if f["control"] == control]
-        counts = [len(selected)] + [sum(1 for f in selected if tool in f["tools"]) for tool in sources]
+        counts = [len(selected)] + [sum(1 for f in selected if found_by(f) == c) for c in columns]
         result = "ERROR" if errors else "FAIL" if selected else "PASS"
-        lines.append(f"| {control} | {name} | **{result}** | {counts[0]} | {counts[1]} | {counts[2]} |")
+        lines.append(f"| {control} | {name} | **{result}** | " + " | ".join(map(str, counts)) + " |")
         totals = [t + c for t, c in zip(totals, counts)]
-    lines.append(f"| **Total** | | **{gate}** | **{totals[0]}** | **{totals[1]}** | **{totals[2]}** |")
+    lines.append(f"| **Total** | | **{gate}** | " + " | ".join(f"**{n}**" for n in totals) + " |")
 
     for control, name in controls:
         selected = [f for f in findings if f["control"] == control]
@@ -133,8 +139,9 @@ def main():
             continue
         lines += ["", f"### {control} {name}: FAIL"]
         for f in selected:
-            found_by = " · ".join(f"{tool} {', '.join(sorted(rules))}" for tool, rules in sorted(f["tools"].items()))
-            lines.append(f"#### `{f['file']}:{f['line']}` · {found_by}")
+            rules = "; ".join(f"{tool}: {', '.join(sorted(r))}" for tool, r in sorted(f["tools"].items()))
+            lines.append(f"#### `{f['file']}:{f['line']}`")
+            lines.append(f"- Found by: **{found_by(f)}** ({rules})")
             if f["commits"]:
                 lines.append("- Commit: " + ", ".join(f"`{c[:7]}`" for c in sorted(f["commits"])))
             text = masked_line(f["file"], f["line"])
@@ -148,15 +155,15 @@ def main():
     with open("secrets.json", "w", encoding="utf-8") as fh:
         json.dump({
             "gate": gate, "mode": mode, "errors": errors,
-            "findings": [dict(f, tools={t: sorted(r) for t, r in f["tools"].items()}, commits=sorted(f["commits"]))
-                         for f in findings],
+            "findings": [dict(f, found_by=found_by(f), tools={t: sorted(r) for t, r in f["tools"].items()},
+                              commits=sorted(f["commits"])) for f in findings],
         }, fh, indent=2)
     level = {"enforce": "error", "warning": "warning"}.get(mode)
     if level:
         for f in findings:
-            found_by = ", ".join(f"{tool} {', '.join(sorted(rules))}" for tool, rules in sorted(f["tools"].items()))
-            print(f"::{level} file={f['file']},line={f['line']},title=#301 {f['control']} secret found::"
-                  f"Found by {found_by}. Remove it and rotate the credential.")
+            rules = "; ".join(f"{tool}: {', '.join(sorted(r))}" for tool, r in sorted(f["tools"].items()))
+            print(f"::{level} file={f['file']},line={f['line']},title=#301 {f['control']} secret ({found_by(f)})::"
+                  f"Found by: {found_by(f)} ({rules}). Remove it and rotate the credential.")
     raise SystemExit(1 if gate == "FAILED" else 0)
 
 
