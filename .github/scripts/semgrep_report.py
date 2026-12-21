@@ -99,10 +99,20 @@ def main():
     if marks:
         out += ["", f"Skipped by `nosemgrep` (needs a reviewer): {', '.join(f'`{m}`' for m in marks)}"]
     if data.get("errors"):
-        out += ["", f"Semgrep scan errors: {len(data['errors'])} (do not block, see semgrep.json)"]
+        out += ["", f"Semgrep scan errors: {len(data['errors'])} (do not block, see the Semgrep Scan log)"]
 
     with open("report.md", "w", encoding="utf-8") as fh:
         fh.write("\n".join(out) + "\n")
+    findings = [{
+        "controls": [c for c, _, cwe in CONTROLS if cwe in loc["cwes"]],
+        "cwe": [f"CWE-{c}" for c in sorted(loc["cwes"])],
+        "file": path, "line": line, "rules": sorted(loc["rules"]),
+        "code": source_lines(path, line, loc["end"]),
+    } for (path, line), loc in sorted(locations.items())]
+    with open("findings.json", "w", encoding="utf-8") as fh:
+        json.dump({"gate": gate, "mode": MODES[mode], "error": error, "total": len(findings),
+                   "findings": findings, "skipped_by_nosemgrep": marks,
+                   "scan_errors": len(data.get("errors", []))}, fh, indent=2)
     level = {"enforce": "error", "warning": "warning"}.get(mode)
     if level:
         for (path, line), loc in sorted(locations.items()):
