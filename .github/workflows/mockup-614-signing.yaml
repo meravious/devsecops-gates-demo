@@ -83,7 +83,8 @@ jobs:
               mv "$f.signed" "$f"; echo "signed: $rel"
             else
               rm -f "$f.signed"; echo "rejected: $rel: $out"
-              rejected=$(jq -c --arg f "$rel" --arg e "$(tail -n 1 <<< "$out")" '. + [{file: $f, error: $e}]' <<< "$rejected")
+              error=$({ grep -m 1 -iE "error|unsupported|unrecognized" <<< "$out" || tail -n 1 <<< "$out"; } | sed 's/^[[:space:]]*//')
+              rejected=$(jq -c --arg f "$rel" --arg e "$error" '. + [{file: $f, error: $e}]' <<< "$rejected")
             fi
           done < <(find dist -type f | sort | { grep -E "$FILE_FILTER" || true; })
           rm -rf "$keys"
