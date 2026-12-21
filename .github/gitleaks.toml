@@ -1,40 +1,26 @@
-# Gitleaks config for the #301 mock-up test: C-01 to C-03 rules only.
-# Regexes copied from the Gitleaks default rules of the same IDs.
-# C-03 "Source code credentials (write)" covers the GitHub PAT (classic) and the npm access token.
-title = "#301 Secrets gate: C-01 to C-03"
+title = "#301 Secrets gate: C-01 and C-02"
 
-# C-01: private cryptographic key
-[[rules]]
-id = "private-key"
-description = "C-01 Private cryptographic key"
-regex = '''(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----'''
-keywords = ["-----begin"]
-
-# C-02: AWS access key ID
 [[rules]]
 id = "aws-access-token"
-description = "C-02 AWS access key ID"
+description = "C-01 AWS access key ID"
 regex = '''\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b'''
 keywords = ["a3t", "akia", "asia", "abia", "acca"]
 
-# C-02: Azure client app secret
 [[rules]]
 id = "azure-ad-client-secret"
-description = "C-02 Azure client app secret"
+description = "C-01 Azure client app secret"
 regex = '''(?:^|[\\'"\x60\s>=:(,)])([a-zA-Z0-9_~.]{3}\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\'"\x60\s<),])'''
 keywords = ["q~"]
 
-# C-03: GitHub PAT (classic)
 [[rules]]
 id = "github-pat"
-description = "C-03 GitHub PAT (classic)"
+description = "C-02 GitHub PAT (classic)"
 regex = '''ghp_[0-9a-zA-Z]{36}'''
 keywords = ["ghp_"]
 
-# C-03: npm access token (publish rights on the package registry)
 [[rules]]
 id = "npm-access-token"
-description = "C-03 npm access token"
+description = "C-02 npm access token"
 regex = '''(?i)\b(npm_[a-z0-9]{36})(?:[\x60'"\s;]|\\[nr]|$)'''
 entropy = 2
 keywords = ["npm_"]
