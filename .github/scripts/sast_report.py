@@ -19,17 +19,11 @@ HOTSPOT_CWES = {
 }
 
 
-MODES = {
-    "enforce": "A failed control blocks the merge.",
-    "warning": "The gate reports but does not block the merge.",
-    "monitor": "Report only, in the evidence artifact; the gate does not block the merge.",
-}
+MODES = {"enforce": "ENFORCED", "warning": "WARNING", "monitor": "MONITORING"}
 
 
 def mode_line():
-    mode = os.environ.get("GATE_MODE", "enforce")
-    note = MODES.get(mode, f"Unknown mode, so the gate enforces. {MODES['enforce']}")
-    return f"Mode: **{mode}**. {note}"
+    return f"Mode: **{MODES.get(os.environ.get('GATE_MODE', 'enforce'), 'ENFORCED')}**"
 
 
 def git(*args):

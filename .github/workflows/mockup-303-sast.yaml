@@ -119,12 +119,7 @@ jobs:
           total=$(count '^(78|22|89|79)$')
           sum() { s=0; for x in "$@"; do case "$x" in ""|*[!0-9]*) ;; *) s=$((s + x)) ;; esac; done; echo "$s"; }
           if [ "$total" = "0" ]; then gate=PASSED; else gate=FAILED; fi
-          case "$GATE_MODE" in
-            enforce) note="A failed control blocks the merge." ;;
-            warning) note="The gate reports but does not block the merge." ;;
-            monitor) note="Report only, in the evidence artifact; the gate does not block the merge." ;;
-            *) note="Unknown mode, so the gate enforces. A failed control blocks the merge." ;;
-          esac
+          case "$GATE_MODE" in warning) label=WARNING ;; monitor) label=MONITORING ;; *) label=ENFORCED ;; esac
           section() {  # control, rule text, cwe regex, note
             n=$(count "$3"); echo "### $1 $2: $(res "$n")"
             [ -n "$4" ] && echo "$4"
@@ -141,7 +136,7 @@ jobs:
             echo; }
           {
             echo "## #303 SAST gate: $gate"
-            echo "Mode: **$GATE_MODE**. $note"
+            echo "Mode: **$label**"
             echo "Run: $RUN_URL · Evidence: artifact \`evidence-303\` (semgrep.json, this report)"
             echo
             echo "Scope: $SCOPE. A finding already on main is not reported again unless this change adds it."
