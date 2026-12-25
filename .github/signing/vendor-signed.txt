@@ -1,3 +1,4 @@
 # Third-party files in the release that already carry a valid vendor signature.
 # The signing service skips them, so it does not replace the vendor signature.
 # The gate still checks each one for a valid signature (S-01).
+vendor-updater.exe
