@@ -1,0 +1,20 @@
+# Scans the main branch of this repository, code and history, with the shared workflow in meravious/security-workflow.
+name: Security baseline scan
+run-name: "Security baseline scan: ${{ inputs.gates }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    uses: meravious/security-workflow/.github/workflows/security-baseline-scan.yaml@add6c22314709705bf2d52b8652c3074ad3424a3
+    with:
+      gates: ${{ inputs.gates }}
