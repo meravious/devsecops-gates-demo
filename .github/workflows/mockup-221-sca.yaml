@@ -1,13 +1,3 @@
-# SCA gate for #221 (mock-up), free-tools version approved by the owner on 2026-12-17.
-# CHANGE: Black Duck SCA (commercial) is replaced by free tools:
-#   C-01 KEV CVE rule        -> OSV-Scanner + filter against a pinned cisagov/kev-data commit
-#   C-02 Restrictive license -> Trivy license scan (Trivy "forbidden" = CRITICAL, "restricted" = HIGH)
-#   C-03 SBOM via REST API   -> Trivy CycloneDX SBOM
-# Test-only change: C-03 also runs on pull requests, so the test can see it.
-# 2026-12-17: a report on the run's Summary page: each control PASS or FAIL, its findings and the evidence;
-#             raw scanner output in the evidence-221 artifact.
-# Scope (owner, 2026-12-17): this gate scans the whole codebase on every PR and push. It is the one exception;
-#             the other gates check only what the PR or push adds.
 name: SCA Gate Pipeline
 
 on:
@@ -16,168 +6,89 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
 
 permissions:
   contents: read
 
 env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
+  TRIVY_VERSION: v0.77.0
   KEV_URL: https://raw.githubusercontent.com/cisagov/kev-data/3234e71c4b9d034535d712cf8de6e718bfdea1d8/known_exploited_vulnerabilities.json
 
 jobs:
-  sca-scan:
-    name: "SCA Scan (OSV-Scanner + Trivy)"
+  trivy-scan:
+    name: "Trivy Scan"
     runs-on: ubuntu-latest
-    outputs:
-      kev: ${{ steps.kev.outcome }}
-      license: ${{ steps.license.outcome }}
-      sbom: ${{ steps.sbom.outputs.status || 'missing' }}
     steps:
-      - uses: actions/checkout@v4
-
-      # C-01: every dependency, direct and transitive, from the lockfiles
-      - uses: google/osv-scanner-action/osv-scanner-action@v2.7.1   # pin to the tag's full commit SHA
-        continue-on-error: true          # osv-scanner fails on any CVE; the next step decides
+      - uses: actions/checkout@v7
         with:
-          scan-args: |-
-            --recursive
-            --format=json
-            --output-file=osv.json
-            ./
-      - name: "C-01: fail on a CVE in CISA KEV"
-        id: kev
-        continue-on-error: true          # the gate decides
+          persist-credentials: false
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+      - name: "Trivy: the whole codebase, every lockfile"
         run: |
-          curl -sSfL "$KEV_URL" -o kev.json
-          jq -r --slurpfile kev kev.json '($kev[0].vulnerabilities | map(.cveID)) as $k
-            | [.results[]?.packages[]? | .package as $p | .vulnerabilities[]?
-               | ([.id] + (.aliases // [])) as $ids | select(any($ids[]; IN($k[])))
-               | "\($p.name) \($p.version) \(.id) \($ids | map(select(startswith("CVE-"))) | join(","))"] | unique[]' osv.json | tee kev-hits.txt
-          [ ! -s kev-hits.txt ]
-
-      - uses: aquasecurity/setup-trivy@v0.3.1
-      - name: "C-02: fail on a Restrictive license"
-        id: license
-        continue-on-error: true          # the gate decides
-        run: |
-          trivy fs --scanners license --severity HIGH,CRITICAL --format json --output license.json .
-          jq -r '.Results[]?.Licenses[]? | "\(.Severity) \(.Name) \(.PkgName // .FilePath)"' license.json | tee license-hits.txt
-          [ ! -s license-hits.txt ]
-
-      - name: "C-03: CycloneDX SBOM"
-        id: sbom
-        run: |
+          trivy fs --scanners vuln,license --format json --output trivy.json .
           trivy fs --format cyclonedx --output sbom.cdx.json .
-          if [ -s sbom.cdx.json ] && jq -e '(.components // []) | length > 0' sbom.cdx.json > /dev/null; then
-            echo "status=generated" >> "$GITHUB_OUTPUT"
-          else
-            echo "status=missing" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: steps.sbom.outputs.status == 'generated'
+      - uses: actions/upload-artifact@v7
         with:
-          name: sbom-${{ github.sha }}
-          path: sbom.cdx.json
-
-      # Report on the run's Summary page (also printed to this log): each control PASS or FAIL, then each
-      # control's findings with evidence. Raw scanner output is in the evidence-221 artifact.
-      - name: "Report: controls, findings, evidence"
-        if: always()
-        env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          KEV: ${{ steps.kev.outcome }}
-          LICENSE: ${{ steps.license.outcome }}
-          SBOM: ${{ steps.sbom.outputs.status || 'missing' }}
-        run: |
-          set +e
-          res() { case "$1" in success) echo PASS ;; failure) echo FAIL ;; *) echo "ERROR (step $1)" ;; esac; }
-          # C-01: every advisory whose ID or alias is in KEV, with the lockfile it came from and the KEV entry
-          if [ -s osv.json ] && [ -s kev.json ]; then
-            jq --slurpfile kev kev.json '($kev[0].vulnerabilities | map({key: .cveID, value: .}) | from_entries) as $k
-              | [.results[]? | .source.path as $src | .packages[]? | .package as $p | .vulnerabilities[]?
-                 | ([.id] + (.aliases // [])) as $ids | [$ids[] | select($k[.])] as $hit | select($hit | length > 0)
-                 | {pkg: $p.name, version: $p.version, ecosystem: $p.ecosystem, lockfile: ($src | sub("^/github/workspace/"; "") | ltrimstr("/")), advisory: .id,
-                    summary: (.summary // "-"), cve: $hit[0], kev: $k[$hit[0]]}] | unique_by(.pkg + .version + .cve)' osv.json > c01-hits.json
-          fi
-          [ -s license.json ] && jq '[.Results[]? | .Target as $t | .Licenses[]? | . + {Target: $t}]' license.json > c02-hits.json
-          n1=$(jq length c01-hits.json 2>/dev/null || echo "-"); n2=$(jq length c02-hits.json 2>/dev/null || echo "-")
-          comps=$(jq '(.components // []) | length' sbom.cdx.json 2>/dev/null || echo 0)
-          r1=$(res "$KEV"); r2=$(res "$LICENSE"); if [ "$SBOM" = generated ]; then r3=PASS; else r3=FAIL; fi
-          if [ "$r1" = PASS ] && [ "$r2" = PASS ] && [ "$r3" = PASS ]; then gate=PASSED; else gate=FAILED; fi
-          {
-            echo "## #221 SCA gate: $gate"
-            echo "Run: $RUN_URL · Evidence: artifact \`evidence-221\` (osv.json, license.json, sbom.cdx.json, this report)"
-            echo
-            echo "| Control | Rule | Result | Findings |"
-            echo "|---|---|---|---|"
-            echo "| C-01 | Dependency has a CVE in CISA KEV | **$r1** | $n1 |"
-            echo "| C-02 | Restrictive license (Trivy CRITICAL or HIGH) | **$r2** | $n2 |"
-            echo "| C-03 | CycloneDX SBOM generated | **$r3** | $comps components |"
-            echo
-            echo "### C-01 Dependency has a CVE in CISA KEV: $r1"
-            if [ "$n1" = 0 ]; then echo "No findings."; fi
-            jq -r '.[] | "#### \(.cve) · \(.pkg) \(.version) (\(.ecosystem))\n- Lockfile: `\(.lockfile)`\n- Advisory: \(.advisory): \(.summary)\n- CISA KEV: added \(.kev.dateAdded), \"\(.kev.vulnerabilityName)\", known ransomware use: \(.kev.knownRansomwareCampaignUse)"' c01-hits.json 2>/dev/null
-            jq -r '.[] | "\(.lockfile)\t\(.pkg)\t\(.version)"' c01-hits.json 2>/dev/null | sort -u | while IFS=$'\t' read -r f p v; do
-              echo "Evidence, \`$p\` in \`$f\`:"
-              echo '```'
-              out=$(grep -n -F "$p" "$f" | grep -F "$v" | head -n 3)   # a line with name and version (gradle, requirements)
-              [ -n "$out" ] || out=$(grep -n -F -A 3 "$p" "$f" | head -n 4)   # else the name and the lines after it (package-lock)
-              echo "$out"
-              echo '```'
-            done
-            echo
-            echo "### C-02 Restrictive license: $r2"
-            if [ "$n2" = 0 ]; then echo "No findings."; fi
-            jq -r '.[] | "#### \(.Severity) · \(.Name) · \(.PkgName // "-")\n- Category: \(.Category // "-")\n- Found in: `\(.FilePath // .Target)`"' c02-hits.json 2>/dev/null
-            jq -r '.[] | "\(.FilePath // .Target)\t\(.Name)"' c02-hits.json 2>/dev/null | sort -u | while IFS=$'\t' read -r f l; do
-              [ -f "$f" ] || continue
-              echo "Evidence, \`$l\` in \`$f\`:"
-              echo '```json'
-              grep -n -F "$l" "$f" | head -n 3
-              echo '```'
-            done
-            echo
-            echo "### C-03 CycloneDX SBOM: $r3"
-            if [ "$SBOM" = generated ]; then
-              echo "- File: \`sbom.cdx.json\`, CycloneDX $(jq -r '.specVersion' sbom.cdx.json), $comps components, artifact \`sbom-${GITHUB_SHA}\`"
-              echo "- Components: $(jq -r '[.components[]? | select(.version != null) | "\(.name)@\(.version)"] | .[:10] | join(", ")' sbom.cdx.json)"
-            else
-              echo "- No SBOM with components was produced."
-            fi
-            echo
-          } > report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
-          cat report.md
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: evidence-221
+          name: scan-221-trivy
           path: |
-            osv.json
-            license.json
+            trivy.json
             sbom.cdx.json
-            c01-hits.json
-            c02-hits.json
-            report.md
 
-  # Final Gate: KEV CVE, Restrictive license, missing SBOM or failed scan -> FAIL
   sca-gate-summary:
     name: "SCA Gate Summary"
-    needs: [sca-scan]
+    needs: [trivy-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - name: Check Gate Results
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: scan-221-trivy
+      - name: "Report: controls, findings, evidence"
         env:
-          JOB: ${{ needs.sca-scan.result }}
-          KEV: ${{ needs.sca-scan.outputs.kev }}
-          LICENSE: ${{ needs.sca-scan.outputs.license }}
-          SBOM: ${{ needs.sca-scan.outputs.sbom }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          echo "KEV: $KEV | License: $LICENSE | SBOM: $SBOM"
-          if [ "$JOB" != "success" ] || [ "$KEV" != "success" ] || [ "$LICENSE" != "success" ] || [ "$SBOM" != "generated" ]; then
-            echo "SCA Gate: FAILED"
-            echo "### SCA Gate: FAILED (KEV: $KEV, License: $LICENSE, SBOM: $SBOM, scan job: $JOB)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo "SCA Gate: PASSED"
-          echo "### SCA Gate: PASSED" >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          curl -sSfL "$KEV_URL" -o "$RUNNER_TEMP/kev.json" && cp "$RUNNER_TEMP/kev.json" kev.json
+          python3 .github/scripts/sca_report.py
+          rc=$?
+          rm -f kev.json
+          case "$GATE_MODE" in
+            monitor) ;;
+            warning) cat report.md >> "$GITHUB_STEP_SUMMARY"
+                     [ "$rc" = 0 ] || echo "::warning title=#221 SCA gate::Controls failed in warning mode; the merge is not blocked" ;;
+            *) cat report.md >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          cat report.md
+          case "$GATE_MODE" in monitor|warning) exit 0 ;; *) exit "$rc" ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: scan-221-report
+          path: report.md
+      - name: "Evidence: one artifact, evidence-221"
+        if: always()
+        uses: actions/upload-artifact/merge@v7
+        with:
+          name: evidence-221
+          pattern: scan-221-*
+          delete-merged: true
