@@ -1,7 +1,3 @@
-# IaC security gate for #205 (mock-up)
-# Copied from Confluence #205 section 2.4. Test-only change: one "Test harness" step that prints
-# which check IDs matched, so the run log shows which controls fired. One fix after the 2026-12-17 runs:
-# the Trivy ID compare (see FIX below).
 name: IaC Security Gate
 
 on:
@@ -10,65 +6,105 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
 
 permissions:
   contents: read
 
+env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
+  TRIVY_VERSION: v0.77.0
+
 jobs:
-  # Scan: cloud templates (I-01, I-02), Kubernetes manifests and Helm charts (I-03, I-04)
   iac-scan:
-    name: "IaC Scan"
+    name: "Trivy IaC Scan"
     runs-on: ubuntu-latest
     outputs:
-      found: ${{ steps.count.outputs.found }}
+      results: ${{ steps.scan.outputs.results }}
+      scanned: ${{ steps.scope.outputs.scanned }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: "3.12"
-      - run: pip install checkov==3.4.15
-      - name: Count I-01 to I-04 findings
-        id: count
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "IaC files this PR or push changes"
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          # I-01: CKV_AWS_1 (IAM policy with "*:*")
-          # I-02: CKV_AWS_24 (SSH), CKV_AWS_25 (RDP); add the network ACL check
-          checkov -d . --framework terraform,cloudformation \
-            --check CKV_AWS_1,CKV_AWS_24,CKV_AWS_25 \
-            --output json --soft-fail > checkov.json
-          # I-03: KSV017, KSV103, KSV009, KSV010, KSV008, KSV023, KSV022 (Pod Security Standards Baseline)
-          # I-04: KSV111 (cluster-admin binding), KSV044 (wildcard verbs and resources)
-          docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:latest \
-            config --misconfig-scanners kubernetes,helm --format json --output trivy.json .
-          iac=$(jq '[.. | objects | .failed_checks? // empty | .[]] | length' checkov.json)
-          # FIX (run 49975363098): Trivy prints IDs as KSV-0017, so "KSV017" never matched and I-03/I-04 counted 0.
-          # n() drops "AVD-", dashes and leading zeros, so KSV017, KSV-0017 and AVD-KSV-0017 all compare equal.
-          k8s=$(jq 'def n: gsub("^AVD-|-"; "") | sub("^KSV0*"; "KSV");
-            [.Results[]?.Misconfigurations[]? | select(.Status == "FAIL")
-            | select(.ID | n | IN(("KSV017","KSV103","KSV009","KSV010","KSV008","KSV023","KSV022","KSV111","KSV044") | n))]
-            | length' trivy.json)
-          echo "found=$((iac + k8s))" >> "$GITHUB_OUTPUT"
-
-      # Test harness only (not part of the mock-up): list what matched and every failed Trivy ID
-      - name: "Test harness: list findings"
-        if: always()
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          if [ -n "$base" ]; then git diff --name-only --diff-filter=d "$base" HEAD; else git ls-files; fi > "$RUNNER_TEMP/changed.txt"
+          mkdir -p "$RUNNER_TEMP/scope"
+          { grep -E '\.(tf|tf\.json|ya?ml|json|tpl)$' "$RUNNER_TEMP/changed.txt" || true; } | { grep -v '^\.github/' || true; } | while read -r f; do
+            d=$(dirname "$f"); chart=""
+            while [ "$d" != . ] && [ "$d" != / ]; do [ -f "$d/Chart.yaml" ] && chart="$d"; d=$(dirname "$d"); done
+            if [ -n "$chart" ]; then mkdir -p "$RUNNER_TEMP/scope/$chart"; cp -r "$chart/." "$RUNNER_TEMP/scope/$chart/"
+            else mkdir -p "$RUNNER_TEMP/scope/$(dirname "$f")"; cp "$f" "$RUNNER_TEMP/scope/$f"; fi
+          done
+          scanned=$(cd "$RUNNER_TEMP/scope" && find . -type f | sed 's|^\./||' | sort | jq -Rsc 'split("\n") | map(select(. != ""))')
+          echo "IaC files to scan: $scanned"
+          echo "scanned=$scanned" >> "$GITHUB_OUTPUT"
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+      - name: "Trivy: changed IaC files"
+        id: scan
         run: |
-          echo "== Checkov failed checks (gate set)"
-          jq -r '[.. | objects | .failed_checks? // empty | .[]] | .[] | "\(.check_id) \(.file_path) \(.resource)"' checkov.json || true
-          echo "== Trivy FAIL results (all IDs, gate counts only the listed ones)"
-          jq -r '.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL") | "\(.ID) \(.AVDID // "-") \($t)"' trivy.json | sort -u || true
-          echo "== found=${{ steps.count.outputs.found }}"
+          (cd "$RUNNER_TEMP/scope" && trivy config --misconfig-scanners terraform,cloudformation,kubernetes,helm \
+            --config-check "$GITHUB_WORKSPACE/.github/trivy" --check-namespaces user \
+            --format json --output "$RUNNER_TEMP/trivy.json" .)
+          results=$(jq -c '[.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status == "FAIL")
+            | {file: $t, id: (.ID // .AVDID), title: .Title, message: .Message, severity: .Severity,
+               resource: (.CauseMetadata.Resource // ""), start: (.CauseMetadata.StartLine // 0), end: (.CauseMetadata.EndLine // 0),
+               code: [(.CauseMetadata.Code.Lines // [])[] | select(.IsCause) | {n: .Number, text: .Content}][:12]}]' \
+            "$RUNNER_TEMP/trivy.json")
+          echo "IaC findings (all Trivy checks): $(jq length <<< "$results")"
+          jq -r '.[] | "\(.id) \(.file):\(.start) \(.message)"' <<< "$results"
+          echo "results=$results" >> "$GITHUB_OUTPUT"
 
-  # Final Gate: any finding -> FAIL
   iac-gate-summary:
     name: "IaC Gate Summary"
     needs: [iac-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - name: Check Gate Results
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: "Report: controls, findings, evidence"
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          IAC_STEP: ${{ needs.iac-scan.result }}
+          IAC_RESULTS: ${{ needs.iac-scan.outputs.results }}
+          IAC_SCANNED: ${{ needs.iac-scan.outputs.scanned }}
         run: |
-          if [ "${{ needs.iac-scan.result }}" != "success" ] || [ "${{ needs.iac-scan.outputs.found }}" != "0" ]; then
-            echo "IaC Gate: FAILED"
-            exit 1
-          fi
-          echo "IaC Gate: PASSED"
+          set +e
+          python3 .github/scripts/iac_report.py
+          rc=$?
+          [ "$GATE_MODE" = monitor ] || cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          case "$GATE_MODE" in monitor|warning) exit 0 ;; *) exit "$rc" ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: evidence-205
+          path: |
+            report.md
+            iac.json

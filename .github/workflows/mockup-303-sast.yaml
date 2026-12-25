@@ -1,7 +1,18 @@
 # SAST gate for #303 (mock-up), free-tools version approved by the owner on 2026-12-17.
 # CHANGE: SonarQube (commercial server) and CodeQL (needs GitHub Code Security on a private repo) are
-#         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-05, which is
+#         replaced by Semgrep CE. The gate counts findings whose CWE tag is one of C-01 to C-04, which is
 #         the block rule's own wording ("a finding tagged CWE-78" and so on). No Maven, no Java.
+# Fixes after the 2026-12-17 runs:
+#   - local rules in .github/semgrep/ add the Node child_process sink the registry packs missed
+#   - reviewed false positives are marked "# nosemgrep" in the code; the report lists each mark in one line,
+#     so a reviewer sees it (protect them with CODEOWNERS in a real repo)
+#   - .github/ is not scanned: Semgrep cannot fully parse the workflow YAML (PartialParsing errors);
+#     the gate covers application code
+# CHANGE (owner, 2026-12-17): the gate counts only findings this PR or push adds. Semgrep runs with
+#   --baseline-commit, so a finding that is already on main is not reported again. #221 SCA is the one
+#   gate that scans the whole codebase.
+# CHANGE (owner, 2026-12-21): Semgrep Scan is one job, the gate another; a short report (result, why,
+#   table, one line per finding location), the same layout as the Secrets report.
 name: SAST Gate Pipeline
 
 on:
@@ -10,47 +21,108 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: choice
+        options: [enforce, warning, monitor]
+        default: enforce
+  workflow_call:
+    inputs:
+      mode:
+        description: "Gate mode: enforce, warning or monitor"
+        type: string
+        default: enforce
 
 permissions:
   contents: read
+
+env:
+  GATE_MODE: ${{ inputs.mode || 'enforce' }}
 
 jobs:
   semgrep-scan:
     name: "Semgrep Scan"
     runs-on: ubuntu-latest
     outputs:
-      found: ${{ steps.count.outputs.found }}
+      results: ${{ steps.semgrep.outputs.results }}
+      changed: ${{ steps.semgrep.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0               # Semgrep needs the base commit for --baseline-commit
+          persist-credentials: false
+      # Scope: what this PR or push adds. A PR run checks out the merge commit, whose first parent is main;
+      # a push compares with the commit before the push. Manual run or new branch: the branch's own
+      # commits since it left main (merge-base). The PR's changes only, never the whole tree.
+      # The file list stays outside the checkout: --baseline-commit needs a clean work tree.
+      - name: "Scope: this PR's or push's own changes"
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base="$BEFORE" ;;
+            *) base="" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=$(git merge-base origin/main HEAD)
+          if [ -n "$base" ]; then
+            git diff --name-only --diff-filter=d "$base" HEAD > "$RUNNER_TEMP/changed.txt"; scope="findings added since ${base:0:7}"
+          else
+            git ls-files > "$RUNNER_TEMP/changed.txt"; scope="whole tree (no base commit)"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope; $(wc -l < "$RUNNER_TEMP/changed.txt") changed file(s)"
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install semgrep   # pin to a version before production use
       - name: Scan with Semgrep CE
+        id: semgrep
+        env:
+          BASE: ${{ steps.scope.outputs.base }}
         run: |
-          semgrep scan --metrics=off --json --output semgrep.json \
-            --config p/python --config p/javascript --config p/owasp-top-ten .
-      - name: Count C-01 to C-05 findings
-        id: count
-        run: |
-          jq -r '.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
-                  | test("^CWE-(78|22|89|77|79):")] | any)
-                 | "\(.check_id) \(.path):\(.start.line) \(.extra.metadata.cwe | if type == "string" then . else join(" | ") end)"' semgrep.json
-          echo "errors: $(jq '.errors | length' semgrep.json)"
-          echo "found=$(jq '[.results[] | select([.extra.metadata.cwe // [] | if type == "string" then [.] else . end | .[]
-                  | test("^CWE-(78|22|89|77|79):")] | any)] | length' semgrep.json)" >> "$GITHUB_OUTPUT"
+          semgrep scan --metrics=off --json --output "$RUNNER_TEMP/semgrep.json" \
+            --config p/python --config p/javascript --config p/owasp-top-ten \
+            --config .github/semgrep/ --exclude .github ${BASE:+--baseline-commit "$BASE"} .
+          echo "Results: $(jq '.results | length' "$RUNNER_TEMP/semgrep.json"), errors: $(jq '.errors | length' "$RUNNER_TEMP/semgrep.json")"
+          # hand the gate job only the fields the report needs (no extra artifact)
+          echo "results=$(jq -c '{results: [.results[] | {check_id, path, start: {line: .start.line}, end: {line: .end.line},
+                extra: {metadata: {cwe: .extra.metadata.cwe}}}], errors: [.errors[] | {type}]}' "$RUNNER_TEMP/semgrep.json")" >> "$GITHUB_OUTPUT"
+          echo "changed=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$RUNNER_TEMP/changed.txt")" >> "$GITHUB_OUTPUT"
 
-  # Final Gate: any finding -> FAIL
   sast-gate-summary:
     name: "SAST Gate Summary"
     needs: [semgrep-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - name: Check Gate Results
+      - uses: actions/checkout@v7      # the report reads the nosemgrep marks in the changed files
+        with:
+          persist-credentials: false
+      - name: "Report: result, why, controls, finding locations"
+        env:
+          SCAN_STEP: ${{ needs.semgrep-scan.result }}
+          SEMGREP_RESULTS: ${{ needs.semgrep-scan.outputs.results }}
+          CHANGED_FILES: ${{ needs.semgrep-scan.outputs.changed }}
+          CHANGED: ${{ runner.temp }}/changed.txt
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ "${{ needs.semgrep-scan.result }}" != "success" ] || [ "${{ needs.semgrep-scan.outputs.found }}" != "0" ]; then
-            echo "SAST Gate: FAILED"
-            exit 1
-          fi
-          echo "SAST Gate: PASSED"
+          set +e
+          [ -n "$SEMGREP_RESULTS" ] && printf '%s\n' "$SEMGREP_RESULTS" > "$RUNNER_TEMP/semgrep.json" && cp "$RUNNER_TEMP/semgrep.json" semgrep.json
+          printf '%s\n' "${CHANGED_FILES:-[]}" | jq -r '.[]' > "$CHANGED"
+          python3 .github/scripts/semgrep_report.py
+          rc=$?
+          [ "$GATE_MODE" = monitor ] || cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          rm -f semgrep.json
+          case "$GATE_MODE" in monitor|warning) exit 0 ;; *) exit "$rc" ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: evidence-303
+          path: |
+            report.md
+            findings.json
