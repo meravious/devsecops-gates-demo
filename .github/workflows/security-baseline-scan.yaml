@@ -15,6 +15,6 @@ permissions:
 
 jobs:
   baseline:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-scan.yaml@691a9b971c93bae4eba5e38e9cb712e5f83f78c0
+    uses: meravious/security-workflow/.github/workflows/security-baseline-scan.yaml@52ab0e2fe74ce53eda6aebe23ff82c8680a0b67f
     with:
       gates: ${{ inputs.gates }}
