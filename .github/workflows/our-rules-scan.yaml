@@ -1,0 +1,19 @@
+name: Our rules scan
+run-name: "Our rules scan: ${{ inputs.gates }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    uses: meravious/security-workflow/.github/workflows/our-rules-scan.yaml@4817b0a54c6f9289b1cc9ac7dd33349af3e7d551
+    with:
+      gates: ${{ inputs.gates }}
