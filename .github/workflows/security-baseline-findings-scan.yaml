@@ -1,0 +1,24 @@
+name: Security Baseline Findings Scan
+run-name: "Security Baseline Findings Scan: ${{ inputs.gates }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
+        type: string
+        default: all
+      live_test:
+        description: "Test the secrets found online at their provider"
+        type: boolean
+        default: true # every secret in this repository is fake
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@1fe8d078457519e883d88918e2e348071b5ed910
+    with:
+      gates: ${{ inputs.gates }}
+      live_test: ${{ inputs.live_test }}
