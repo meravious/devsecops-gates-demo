@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/aio-scan.yaml@90ccd8c9681a05425b92073ec3428da04f11c129
+    uses: meravious/security-workflow/.github/workflows/aio-scan.yaml@59ef7e9d96905be15df2e4688ad45ca74f31523c
     with:
       gates: ${{ inputs.gates }}
       live_test: ${{ inputs.live_test }}
