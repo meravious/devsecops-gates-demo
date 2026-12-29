@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@fa6b428279323c28674291a5e8878d45c15970bb
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@048eaf4e9d784a9fae35b7bd631775729c71e7ae
     with:
       gates: ${{ inputs.gates }}
       live_test: ${{ inputs.live_test }}
