@@ -10,8 +10,9 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@6baf1dbe54450d6877a4ce1ce744bcd24604a0b0
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@d8de8a783045805307fe5b65325464fb522ca246
     with:
+      gates: all
       live_test: true # every secret in this repository is fake
 
   check:   # test branch only: what a person gets who downloads the zip
@@ -24,9 +25,6 @@ jobs:
       - name: "One Markdown file: summary.md"
         run: |
           [ "$(find all -name '*.md' | wc -l)" = 1 ]; echo "ZIP=$(dirname "$(find all -name summary.md)")" >> "$GITHUB_ENV"
-      - name: "The reports of the 10 Trivy secret jobs"
-        run: |
-          [ "$(find "$ZIP" -name 'trivy_secrets-*.sarif' | wc -l)" = 10 ]
       - name: "The right number for each report, and the right total"
         run: |
           cd "$ZIP"; count() { jq -s '[.[].runs[].results | length] | add' "$@"; }
@@ -36,3 +34,7 @@ jobs:
             grep -qF "| $row | $n |" summary.md || { echo "not right: $row $n"; exit 1; }
           done
           grep -qF "| **Total** | $(count ./*/*.sarif) |" summary.md; cat summary.md
+      - name: "All six folders"
+        run: |
+          cd "$ZIP"; folders=$(find . -mindepth 1 -maxdepth 1 -type d | sed 's/.*devsecops-gates-demo_//' | sort | xargs); echo "$folders"
+          [ "$folders" = "semgrep_sast trivy_container trivy_iac trivy_sca trivy_secrets trufflehog_secrets" ]
