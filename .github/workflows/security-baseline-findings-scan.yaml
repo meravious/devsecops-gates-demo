@@ -10,11 +10,9 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@d8de8a783045805307fe5b65325464fb522ca246
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@e2dc7534d1d3a0572c125b5d90c92f046d5ea2bf
     with:
-      gates: secrets, iac
-      exclude_path: k8s, infra/terraform/pr-*.tf
-      exclude_file_type: pem,.env
+      gates: all
       live_test: true # every secret in this repository is fake
 
   check:   # test branch only: what a person gets who downloads the zip
@@ -36,11 +34,7 @@ jobs:
             grep -qF "| $row | $n |" summary.md || { echo "not right: $row $n"; exit 1; }
           done
           grep -qF "| **Total** | $(count ./*/*.sarif) |" summary.md; cat summary.md
-      - name: "Only the folders of secrets and iac, and the summary says so"
+      - name: "All six folders"
         run: |
           cd "$ZIP"; folders=$(find . -mindepth 1 -maxdepth 1 -type d | sed 's/.*devsecops-gates-demo_//' | sort | xargs); echo "$folders"
-          [ "$folders" = "trivy_iac trivy_secrets trufflehog_secrets" ]; head -1 summary.md | grep -F 'gates: secrets,iac'; grep -F 'Not scanned: `k8s,infra/terraform/pr-*.tf,*.pem,*.env`' summary.md
-      - name: "Nothing from an excluded path or file type, and the other files are there"
-        run: |
-          cd "$ZIP"; jq -r '.runs[].results[].locations[0].physicalLocation.artifactLocation.uri' ./*/*.sarif | sort | uniq -c > ../places; cat ../places
-          if grep -E '(^|[ /])k8s/|/pr-[^/]*\.tf$|\.pem$|\.env$' ../places; then exit 1; fi; grep -F infra/terraform/bad.tf ../places
+          [ "$folders" = "semgrep_sast trivy_container trivy_iac trivy_sca trivy_secrets trufflehog_secrets" ]
