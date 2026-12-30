@@ -10,10 +10,12 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@e2dc7534d1d3a0572c125b5d90c92f046d5ea2bf
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@669259f1f08a67122bccda50979a7b2e5f8841d7
     with:
       gates: all
       live_test: true # every secret in this repository is fake
+      exclude_path: "../x, *, (old)/[a b].py, nothing/*.xyz"   # strange on purpose: must not stop the scan
+      exclude_file_type: "*, .none"
 
   check:   # test branch only: what a person gets who downloads the zip
     needs: scan
@@ -30,11 +32,11 @@ jobs:
           cd "$ZIP"; count() { jq -s '[.[].runs[].results | length] | add' "$@"; }
           for file in ./*/*.sarif; do
             file=${file#./}; row=$file; n=$(count "$file")
-            if [[ $file == *trivy_secrets-* ]]; then row="${file%-*}-*.sarif"; n=$(count ./*/trivy_secrets-*.sarif); fi
+            if [[ $file == *_secrets-* ]]; then row="${file%-*}-*.sarif"; n=$(count "${file%-*}"-*.sarif); fi
             grep -qF "| $row | $n |" summary.md || { echo "not right: $row $n"; exit 1; }
           done
           grep -qF "| **Total** | $(count ./*/*.sarif) |" summary.md; cat summary.md
-      - name: "All six folders"
+      - name: "All seven folders"
         run: |
           cd "$ZIP"; folders=$(find . -mindepth 1 -maxdepth 1 -type d | sed 's/.*devsecops-gates-demo_//' | sort | xargs); echo "$folders"
-          [ "$folders" = "semgrep_sast trivy_container trivy_iac trivy_sca trivy_secrets trufflehog_secrets" ]
+          [ "$folders" = "gitleaks_secrets semgrep_sast trivy_container trivy_iac trivy_sca trivy_secrets trufflehog_secrets" ]
