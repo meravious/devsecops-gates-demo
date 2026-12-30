@@ -10,6 +10,29 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@2b8d8f8c18d5a2de7c94283c10f0a860047a990a
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@6baf1dbe54450d6877a4ce1ce744bcd24604a0b0
     with:
       live_test: true # every secret in this repository is fake
+
+  check:   # test branch only: what a person gets who downloads the zip
+    needs: scan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {path: all}
+      - name: "One Markdown file: summary.md"
+        run: |
+          [ "$(find all -name '*.md' | wc -l)" = 1 ]; echo "ZIP=$(dirname "$(find all -name summary.md)")" >> "$GITHUB_ENV"
+      - name: "The reports of the 10 Trivy secret jobs"
+        run: |
+          [ "$(find "$ZIP" -name 'trivy_secrets-*.sarif' | wc -l)" = 10 ]
+      - name: "The right number for each report, and the right total"
+        run: |
+          cd "$ZIP"; count() { jq -s '[.[].runs[].results | length] | add' "$@"; }
+          for file in ./*/*.sarif; do
+            file=${file#./}; row=$file; n=$(count "$file")
+            if [[ $file == *trivy_secrets-* ]]; then row="${file%-*}-*.sarif"; n=$(count ./*/trivy_secrets-*.sarif); fi
+            grep -qF "| $row | $n |" summary.md || { echo "not right: $row $n"; exit 1; }
+          done
+          grep -qF "| **Total** | $(count ./*/*.sarif) |" summary.md; cat summary.md
