@@ -1,24 +1,15 @@
+# Test branch: a push to it starts the scan. main has the live version
 name: Security Baseline Findings Scan
-run-name: "Security Baseline Findings Scan: ${{ inputs.gates }}"
 
 on:
-  workflow_dispatch:
-    inputs:
-      gates:
-        description: "all, or one or more of: secrets, sast, sca, container, iac (example: secrets,sca)"
-        type: string
-        default: all
-      live_test:
-        description: "Test the secrets found online at their provider"
-        type: boolean
-        default: true # every secret in this repository is fake
+  push:
+    branches: [test/one-for-all]
 
 permissions:
   contents: read
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@4629f307a497e14b7a2546015e72b5e4f9b89041
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@960f1e8ab94fb1988c2f2418e334283c5d974adc
     with:
-      gates: ${{ inputs.gates }}
-      live_test: ${{ inputs.live_test }}
+      live_test: true # every secret in this repository is fake
