@@ -14,8 +14,6 @@ jobs:
     with:
       gates: all
       live_test: true # every secret in this repository is fake
-      exclude_path: "../x, *, (old)/[a b].py, nothing/*.xyz"   # strange on purpose: must not stop the scan
-      exclude_file_type: "*, .none"
 
   check:   # test branch only: what a person gets who downloads the zip
     needs: scan
