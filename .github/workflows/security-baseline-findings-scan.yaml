@@ -8,12 +8,16 @@ on:
         description: "all, or a list of: secrets, sast, sca, container, iac (example: secrets,iac)"
         type: string
         default: all
+      gitleaks:
+        description: "Gitleaks in the secrets gate: off is faster, with fewer false positives"
+        type: boolean
+        default: true
       exclude_path:
-        description: "Files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"
+        description: "Optional: files and folders that no tool scans, a list (example: docs/old,db/migrations/*.json)"
         type: string
         default: ""
       exclude_file_type:
-        description: "File types that no tool scans, a list (example: svg,snap,min.js)"
+        description: "Optional: file types that no tool scans, a list (example: svg,snap,min.js)"
         type: string
         default: ""
       live_test:
@@ -26,9 +30,10 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@e2dc7534d1d3a0572c125b5d90c92f046d5ea2bf
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@669259f1f08a67122bccda50979a7b2e5f8841d7
     with:
       gates: ${{ inputs.gates }}
+      gitleaks: ${{ inputs.gitleaks }}
       exclude_path: ${{ inputs.exclude_path }}
       exclude_file_type: ${{ inputs.exclude_file_type }}
       live_test: ${{ inputs.live_test }}
