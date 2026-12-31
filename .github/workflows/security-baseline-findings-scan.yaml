@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@702f2cf6d37c4f15f66aa16442a7b2583f30a547
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@749ab7cbeb352841cb01175bc0197165bcf8f6d6
     with:
       gates: all
       live_test: true # every secret in this repository is fake
