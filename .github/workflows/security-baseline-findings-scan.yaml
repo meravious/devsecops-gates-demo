@@ -14,27 +14,3 @@ jobs:
     with:
       gates: all
       live_test: true # every secret in this repository is fake
-
-  check:   # test branch only: what a person gets who downloads the zip
-    needs: scan
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {path: all}
-      - name: "One Markdown file: summary.md"
-        run: |
-          [ "$(find all -name '*.md' | wc -l)" = 1 ]; echo "ZIP=$(dirname "$(find all -name summary.md)")" >> "$GITHUB_ENV"
-      - name: "The right number for each report, and the right total"
-        run: |
-          cd "$ZIP"; count() { jq -s '[.[].runs[].results | length] | add' "$@"; }
-          for file in ./*/*.sarif; do
-            file=${file#./}; row=$file; n=$(count "$file")
-            if [[ $file == *_secrets-* ]]; then row="${file%-*}-*.sarif"; n=$(count "${file%-*}"-*.sarif); fi
-            grep -qF "| $row | $n |" summary.md || { echo "not right: $row $n"; exit 1; }
-          done
-          grep -qF "| **Total** | $(count ./*/*.sarif) |" summary.md; cat summary.md
-      - name: "All seven folders"
-        run: |
-          cd "$ZIP"; folders=$(find . -mindepth 1 -maxdepth 1 -type d | sed 's/.*devsecops-gates-demo_//' | sort | xargs); echo "$folders"
-          [ "$folders" = "gitleaks_secrets semgrep_sast trivy_container trivy_iac trivy_sca trivy_secrets trufflehog_secrets" ]
