@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   scan:
-    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@ca5c2c923e5b5dc03761390fb147604d49297f64
+    uses: meravious/security-workflow/.github/workflows/security-baseline-findings-scan.yaml@749ab7cbeb352841cb01175bc0197165bcf8f6d6
     with:
       gates: ${{ inputs.gates }}
       gitleaks: ${{ inputs.gitleaks }}
